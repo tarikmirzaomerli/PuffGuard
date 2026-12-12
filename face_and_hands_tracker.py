@@ -27,6 +27,7 @@ import signal
 import sys
 import threading
 import time
+import urllib.request
 from collections import deque
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -34,7 +35,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 import cv2
-import mediapipe as mp
 import numpy as np
 
 from config import (
@@ -44,6 +44,11 @@ from config import (
     resolve_model_candidates,
 )
 from sensors import create_sensor_manager
+
+try:
+    import mediapipe as mp
+except Exception:
+    mp = None
 
 try:
     from picamera2 import Picamera2
@@ -290,6 +295,224 @@ def calculate_ear(eye_points: list[int], landmarks: Any, width: int, height: int
     if h == 0:
         return 0.3
     return (v1 + v2) / (2.0 * h)
+
+
+# Fixed MediaPipe landmark indices shared across both Legacy Solutions & Tasks API
+LEFT_EYE_INDICES: list[int] = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE_INDICES: list[int] = [362, 385, 387, 263, 373, 380]
+INDEX_FINGER_TIP_INDEX: int = 8
+LIP_LANDMARK_INDICES: tuple[int, ...] = (
+    0, 13, 14, 17, 37, 39, 40, 61, 78, 80, 81, 82, 84, 87, 88, 91, 95,
+    146, 178, 181, 185, 191, 267, 269, 270, 291, 308, 310, 311, 312,
+    314, 317, 318, 321, 324, 375, 402, 405, 409, 415,
+)
+
+# Official Google MediaPipe Tasks model assets (auto-downloaded & cached if missing)
+FACE_LANDMARKER_MODEL_NAME = "face_landmarker.task"
+HAND_LANDMARKER_MODEL_NAME = "hand_landmarker.task"
+FACE_LANDMARKER_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+)
+HAND_LANDMARKER_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+)
+
+
+def _ensure_task_model(model_path: Path, url: str) -> Path:
+    """Return cached MediaPipe .task file or download it atomically from Google storage."""
+    if model_path.is_file() and model_path.stat().st_size > 1024:
+        return model_path
+
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = model_path.with_suffix(model_path.suffix + ".tmp")
+    logger.info("MediaPipe Tasks modeli indiriliyor: %s -> %s", url, model_path)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp, tmp_path.open("wb") as dst:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        tmp_path.replace(model_path)
+        logger.info("MediaPipe Tasks modeli indirildi: %s", model_path)
+        return model_path
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+        raise
+
+
+class MediaPipeTracker:
+    """Unified MediaPipe face/hand tracker supporting both mp.solutions and Tasks API.
+
+    - Legacy mediapipe (<=0.10.21, has `mp.solutions`): uses FaceMesh & Hands.
+    - Modern mediapipe (1.x / >=0.10.22, no `mp.solutions`): uses Tasks API
+      `FaceLandmarker` & `HandLandmarker` with automatic `.task` asset caching.
+    - Graceful fallback: if MediaPipe fails to load or run, disables itself
+      without crashing so PuffGuard continues with YOLOv8-only detection.
+    """
+
+    def __init__(self, project_dir: Path) -> None:
+        self.project_dir = project_dir
+        self.enabled: bool = False
+        self.backend: str = "disabled"
+        self._face_model: Optional[Any] = None
+        self._hand_model: Optional[Any] = None
+        self._last_ts_ms: int = 0
+        self._consecutive_errors: int = 0
+
+        if mp is None:
+            logger.warning(
+                "MediaPipe kutuphanesi yuklenemedi; yalnizca YOLOv8 sigara/nesne tespiti ile devam ediliyor."
+            )
+            return
+
+        if hasattr(mp, "solutions"):
+            self._init_solutions_backend()
+        else:
+            self._init_tasks_backend()
+
+    def _init_solutions_backend(self) -> None:
+        try:
+            mp_face_mesh = mp.solutions.face_mesh
+            mp_hands = mp.solutions.hands
+            self._face_model = mp_face_mesh.FaceMesh(
+                max_num_faces=1,
+                refine_landmarks=False,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+            self._hand_model = mp_hands.Hands(
+                max_num_hands=1,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+            self.enabled = True
+            self.backend = "solutions"
+            logger.info("MediaPipe baslatildi (backend=solutions: FaceMesh + Hands).")
+        except Exception as exc:
+            logger.warning(
+                "MediaPipe solutions baslatilamadi; yalnizca YOLOv8 ile devam ediliyor: %s",
+                exc,
+            )
+            self.close()
+
+    def _init_tasks_backend(self) -> None:
+        try:
+            from mediapipe.tasks.python import BaseOptions, vision
+
+            face_model_path = _ensure_task_model(
+                self.project_dir / FACE_LANDMARKER_MODEL_NAME,
+                FACE_LANDMARKER_MODEL_URL,
+            )
+            hand_model_path = _ensure_task_model(
+                self.project_dir / HAND_LANDMARKER_MODEL_NAME,
+                HAND_LANDMARKER_MODEL_URL,
+            )
+
+            face_options = vision.FaceLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=str(face_model_path)),
+                running_mode=vision.RunningMode.VIDEO,
+                num_faces=1,
+                min_face_detection_confidence=0.5,
+                min_face_presence_confidence=0.5,
+                min_tracking_confidence=0.5,
+                output_face_blendshapes=False,
+                output_facial_transformation_matrixes=False,
+            )
+            hand_options = vision.HandLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=str(hand_model_path)),
+                running_mode=vision.RunningMode.VIDEO,
+                num_hands=1,
+                min_hand_detection_confidence=0.5,
+                min_hand_presence_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+
+            self._face_model = vision.FaceLandmarker.create_from_options(face_options)
+            self._hand_model = vision.HandLandmarker.create_from_options(hand_options)
+            self.enabled = True
+            self.backend = "tasks"
+            logger.info("MediaPipe baslatildi (backend=tasks: FaceLandmarker + HandLandmarker).")
+        except Exception as exc:
+            logger.warning(
+                "MediaPipe Tasks API baslatilamadi; yalnizca YOLOv8 ile devam ediliyor: %s",
+                exc,
+            )
+            self.close()
+
+    def process(self, rgb_frame: np.ndarray) -> tuple[Optional[Any], Optional[Any]]:
+        """Process an RGB frame and return (face_landmarks, hand_landmarks) for the primary person."""
+        if not self.enabled or self._face_model is None or self._hand_model is None:
+            return None, None
+
+        try:
+            if self.backend == "solutions":
+                rgb_frame.flags.writeable = False
+                face_results = self._face_model.process(rgb_frame)
+                hand_results = self._hand_model.process(rgb_frame)
+                rgb_frame.flags.writeable = True
+
+                face_lms = (
+                    face_results.multi_face_landmarks[0].landmark
+                    if getattr(face_results, "multi_face_landmarks", None)
+                    else None
+                )
+                hand_lms = (
+                    hand_results.multi_hand_landmarks[0].landmark
+                    if getattr(hand_results, "multi_hand_landmarks", None)
+                    else None
+                )
+                del face_results, hand_results
+            else:
+                contiguous_rgb = np.ascontiguousarray(rgb_frame)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=contiguous_rgb)
+                ts_ms = max(self._last_ts_ms + 1, int(time.monotonic() * 1000))
+                self._last_ts_ms = ts_ms
+
+                face_results = self._face_model.detect_for_video(mp_image, ts_ms)
+                hand_results = self._hand_model.detect_for_video(mp_image, ts_ms)
+
+                face_lms = (
+                    face_results.face_landmarks[0]
+                    if getattr(face_results, "face_landmarks", None)
+                    else None
+                )
+                hand_lms = (
+                    hand_results.hand_landmarks[0]
+                    if getattr(hand_results, "hand_landmarks", None)
+                    else None
+                )
+                del face_results, hand_results, mp_image
+
+            self._consecutive_errors = 0
+            return face_lms, hand_lms
+        except Exception as exc:
+            self._consecutive_errors += 1
+            logger.warning("MediaPipe isleme hatasi (%d/5): %s", self._consecutive_errors, exc)
+            if self._consecutive_errors >= 5:
+                logger.warning(
+                    "MediaPipe ust uste hata verdigi icin devre disi birakildi; yalnizca YOLOv8 ile devam ediliyor."
+                )
+                self.close()
+            return None, None
+
+    def close(self) -> None:
+        self.enabled = False
+        self.backend = "disabled"
+        for attr in ("_face_model", "_hand_model"):
+            model = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if model is not None:
+                try:
+                    model.close()
+                except Exception:
+                    pass
 
 
 class Picamera2Camera:
@@ -734,17 +957,8 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
         )
         worker_proc.start()
 
-    # MediaPipe FaceMesh & Hands
-    mp_face_mesh = mp.solutions.face_mesh
-    mp_hands = mp.solutions.hands
-
-    LEFT_EYE_INDICES = [33, 160, 158, 133, 153, 144]
-    RIGHT_EYE_INDICES = [362, 385, 387, 263, 373, 380]
-
-    lip_indices = set()
-    for conn in mp_face_mesh.FACEMESH_LIPS:
-        lip_indices.add(conn[0])
-        lip_indices.add(conn[1])
+    # MediaPipe tracker (auto-selects mp.solutions vs Tasks API, or graceful YOLOv8-only fallback)
+    mp_tracker = MediaPipeTracker(cfg.project_dir)
 
     # Ring buffer storing JPEG-compressed frames for 10s rolling evidence video
     frame_buffer: deque[np.ndarray] = deque(maxlen=cfg.ring_buffer_maxlen)
@@ -796,422 +1010,422 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
         camera_loss_start_time = time.time()
 
     try:
-        with mp_face_mesh.FaceMesh(
-            max_num_faces=1,
-            refine_landmarks=False,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
-        ) as face_mesh, mp_hands.Hands(
-            max_num_hands=1,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
-        ) as hands:
-            logger.info(
-                "Izleme basladi | ai_frame_skip=%d | yolo_frame_skip=%d | ring_buffer=%d kare (~%dsn) | headless=%s",
-                cfg.ai_frame_skip,
-                cfg.yolo_frame_skip,
-                cfg.ring_buffer_maxlen,
-                cfg.ring_buffer_seconds,
-                cfg.headless_mode,
-            )
+        logger.info(
+            "Izleme basladi | mediapipe=%s | ai_frame_skip=%d | yolo_frame_skip=%d | ring_buffer=%d kare (~%dsn) | headless=%s",
+            mp_tracker.backend,
+            cfg.ai_frame_skip,
+            cfg.yolo_frame_skip,
+            cfg.ring_buffer_maxlen,
+            cfg.ring_buffer_seconds,
+            cfg.headless_mode,
+        )
 
-            while not stop_event.is_set():
-                loop_start = time.perf_counter()
-                current_time = time.time()
+        while not stop_event.is_set():
+            loop_start = time.perf_counter()
+            current_time = time.time()
 
-                # --- 1. FAIL-SAFE KAMERA BAGLANTISI VE YENIDEN BAGLANMA ---
-                if cap is None or not cap.isOpened():
-                    if camera_loss_start_time is None:
-                        camera_loss_start_time = current_time
+            # --- 1. FAIL-SAFE KAMERA BAGLANTISI VE YENIDEN BAGLANMA ---
+            if cap is None or not cap.isOpened():
+                if camera_loss_start_time is None:
+                    camera_loss_start_time = current_time
 
-                    loss_duration = current_time - camera_loss_start_time
-                    if loss_duration >= cfg.block_duration_req_sec:
-                        if (current_time - last_camera_loss_time) >= cfg.security_cooldown_sec:
-                            if last_valid_frame is not None:
-                                now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-                                closed_photo_path = cfg.output_dir / f"camera_closed_{now_str}.jpg"
-                                cv2.imwrite(str(closed_photo_path), last_valid_frame)
-                                logger.info("Kapanmadan onceki kare kaydedildi: %s", closed_photo_path)
-
-                            send_alert_notification(
-                                "UYARI: Kamera 1 Dakikadır Engellendi!",
-                                "Kamera görüntüsü 1 dakikadır alınamıyor. Yeniden bağlanma deneniyor.",
-                                cfg,
-                            )
-                            voice.speak_async("Uyarı! Kamera görüşü engellendi.")
-                            last_camera_loss_time = current_time
-
-                    logger.warning(
-                        "Kamera baglantisi yok; %.1f saniye sonra yeniden baglanilacak...",
-                        cfg.camera_reconnect_delay_sec,
-                    )
-                    if stop_event.wait(cfg.camera_reconnect_delay_sec):
-                        break
-
-                    cap = open_camera(cfg)
-                    if cap is not None:
-                        consecutive_read_failures = 0
-                        camera_loss_start_time = None
-                        logger.info("Kamera baglantisi yeniden kuruldu.")
-                    continue
-
-                success, frame = cap.read()
-                if not success or frame is None:
-                    consecutive_read_failures += 1
-                    if camera_loss_start_time is None:
-                        camera_loss_start_time = current_time
-
-                    if consecutive_read_failures >= cfg.camera_max_consecutive_failures:
-                        logger.warning(
-                            "Kamera kare okuma %d kez ust uste basarisiz oldu; cihaz sifirlaniyor.",
-                            consecutive_read_failures,
-                        )
-                        try:
-                            cap.release()
-                        except Exception:
-                            pass
-                        cap = None
-                        consecutive_read_failures = 0
-                    else:
-                        if stop_event.wait(0.1):
-                            break
-                    continue
-
-                consecutive_read_failures = 0
-                camera_loss_start_time = None
-
-                # Ensure 640x480 geometry even if driver ignored CAP_PROP_FRAME_*
-                if frame.shape[1] != cfg.frame_width or frame.shape[0] != cfg.frame_height:
-                    frame = cv2.resize(frame, (cfg.frame_width, cfg.frame_height))
-
-                frame = cv2.flip(frame, 1)
-                last_valid_frame = frame
-                h, w = frame.shape[:2]
-
-                frame_counter += 1
-                fps_frame_counter += 1
-
-                # Memory-friendly JPEG compressed ring buffer (10s)
-                ok_enc, enc_frame = cv2.imencode(
-                    ".jpg",
-                    frame,
-                    [cv2.IMWRITE_JPEG_QUALITY, cfg.jpeg_quality],
-                )
-                if ok_enc:
-                    frame_buffer.append(enc_frame)
-
-                # --- 2. SIGARA ICIN 5 SANIYE SONRASI KARE TOPLAMA VE MP4 KAYDI ---
-                if recording_post_event:
-                    post_event_counter += 1
-                    if post_event_counter >= cfg.post_event_frames_required:
-                        video_name = f"cigarette_video_10s_{event_timestamp_str}.mp4"
-                        video_path = cfg.output_dir / video_name
-                        save_fps = float(fps if fps >= 8 else cfg.target_fps)
-
-                        save_compressed_video_async(
-                            list(frame_buffer),
-                            video_path,
-                            width=w,
-                            height=h,
-                            fps=save_fps,
-                            event_name="10s SIGARA VIDEOSU",
-                        )
-                        last_saved_video_name = video_name
-
-                        sensor_snapshot = sensor_manager.get_latest()
-                        send_alert_notification(
-                            "Uyarı: Sigara Doğrulandı!",
-                            f"10 saniyelik video '{video_name}' kaydedildi. ({sensor_snapshot.summary()})",
-                            cfg,
-                        )
-
-                        last_cigarette_notification_time = time.time()
-                        recording_post_event = False
-                        post_event_counter = 0
-
-                # FPS hesaplama & periyodik GC
-                now_fps = time.time()
-                if now_fps - fps_start_time >= 1.0:
-                    fps = fps_frame_counter
-                    fps_frame_counter = 0
-                    fps_start_time = now_fps
-                    gc.collect()
-
-                # --- 3. FRAME SKIPPING: MEDIAPIPE FACEMESH + HANDS + OBSTRUCTION ---
-                if frame_counter % cfg.ai_frame_skip == 0:
-                    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    rgb_frame.flags.writeable = False
-                    face_results = face_mesh.process(rgb_frame)
-                    hand_results = hands.process(rgb_frame)
-                    rgb_frame.flags.writeable = True
-
-                    cached_has_face = bool(face_results.multi_face_landmarks)
-
-                    # Obstruction analysis (brightness + variance + Canny edges)
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    avg_brightness = float(np.mean(gray))
-                    std_brightness = float(np.std(gray))
-                    laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-                    edges = cv2.Canny(gray, 40, 120)
-                    edge_count = int(np.count_nonzero(edges))
-
-                    if cached_has_face:
-                        cached_is_obstructed = False
-                        cached_block_reason = ""
-                    elif avg_brightness < cfg.brightness_obstruction_threshold:
-                        cached_is_obstructed = True
-                        cached_block_reason = "Karartma / Siyah Kapak"
-                    elif edge_count < cfg.edge_count_threshold and (
-                        std_brightness < 14.0 or laplacian_var < 25.0
-                    ):
-                        cached_is_obstructed = True
-                        cached_block_reason = "Kagit / Lense Yapisik Engel"
-                    else:
-                        cached_is_obstructed = False
-                        cached_block_reason = ""
-
-                    del gray, edges
-
-                    cached_lip_center = None
-                    cached_eyes_closed = False
-
-                    if face_results.multi_face_landmarks:
-                        face_landmarks = face_results.multi_face_landmarks[0]
-                        p_left_eye = (face_landmarks.landmark[33].x * w, face_landmarks.landmark[33].y * h)
-                        p_right_eye = (face_landmarks.landmark[263].x * w, face_landmarks.landmark[263].y * h)
-                        cached_eye_distance = calculate_distance(p_left_eye, p_right_eye)
-
-                        lip_x = [int(face_landmarks.landmark[idx].x * w) for idx in lip_indices]
-                        lip_y = [int(face_landmarks.landmark[idx].y * h) for idx in lip_indices]
-                        if lip_x and lip_y:
-                            cached_lip_center = (sum(lip_x) // len(lip_x), sum(lip_y) // len(lip_y))
-
-                        left_ear = calculate_ear(LEFT_EYE_INDICES, face_landmarks.landmark, w, h)
-                        right_ear = calculate_ear(RIGHT_EYE_INDICES, face_landmarks.landmark, w, h)
-                        cached_avg_ear = (left_ear + right_ear) / 2.0
-                        cached_eyes_closed = cached_avg_ear < cfg.ear_threshold
-
-                    cached_hand_pos = None
-                    if hand_results.multi_hand_landmarks:
-                        hand_landmarks = hand_results.multi_hand_landmarks[0]
-                        index_tip = hand_landmarks.landmark[mp_hands.HandLandmark.INDEX_FINGER_TIP]
-                        cached_hand_pos = (int(index_tip.x * w), int(index_tip.y * h))
-
-                    del face_results, hand_results, rgb_frame
-
-                has_face = cached_has_face
-                is_camera_obstructed = cached_is_obstructed
-                block_reason = cached_block_reason
-                lip_center = cached_lip_center
-                eye_distance = cached_eye_distance
-                avg_ear = cached_avg_ear
-                eyes_closed = cached_eyes_closed
-                hand_pos = cached_hand_pos
-
-                # --- 4. KAMERA ENGELLEME SAYACI (1 DAKIKA) ---
-                block_duration = 0.0
-                if is_camera_obstructed:
-                    if block_start_time is None:
-                        block_start_time = current_time
-                    block_duration = current_time - block_start_time
-
-                    if block_duration >= cfg.block_duration_req_sec:
-                        if (current_time - last_blocked_notification_time) >= cfg.security_cooldown_sec:
+                loss_duration = current_time - camera_loss_start_time
+                if loss_duration >= cfg.block_duration_req_sec:
+                    if (current_time - last_camera_loss_time) >= cfg.security_cooldown_sec:
+                        if last_valid_frame is not None:
                             now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-                            blocked_photo_name = f"camera_blocked_{now_str}.jpg"
-                            blocked_photo_path = cfg.output_dir / blocked_photo_name
-                            cv2.imwrite(str(blocked_photo_path), frame)
-                            logger.info("Kamera engelleme fotografi kaydedildi: %s", blocked_photo_path)
-
-                            send_alert_notification(
-                                "UYARI: Kamera Önü Engellendi!",
-                                f"Kamera görüşü 1 dakikadır kapalı/engelli ({block_reason}). Fotoğraf: {blocked_photo_name}",
-                                cfg,
-                            )
-                            voice.speak_async("Uyarı! Kamera görüşü engellendi.")
-                            last_blocked_notification_time = current_time
-                else:
-                    block_start_time = None
-
-                # --- 5. UYKU SAYACI (1 DAKIKA) ---
-                sleep_cooldown_remaining = max(0.0, cfg.sleep_cooldown_sec - (current_time - last_sleep_notification_time))
-                in_sleep_cooldown = (current_time - last_sleep_notification_time) < cfg.sleep_cooldown_sec
-
-                sleep_duration = 0.0
-                if eyes_closed and not is_camera_obstructed and has_face:
-                    if sleep_start_time is None:
-                        sleep_start_time = current_time
-                    sleep_duration = current_time - sleep_start_time
-
-                    if sleep_duration >= cfg.sleep_duration_req_sec and not in_sleep_cooldown:
-                        now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        sleep_video_name = f"sleep_alert_{now_str}.mp4"
-                        sleep_video_path = cfg.output_dir / sleep_video_name
-                        save_fps = float(fps if fps >= 8 else cfg.target_fps)
-
-                        save_compressed_video_async(
-                            list(frame_buffer),
-                            sleep_video_path,
-                            width=w,
-                            height=h,
-                            fps=save_fps,
-                            event_name="1 DAKIKALIK UYKU VIDEOSU",
-                        )
-                        last_saved_video_name = sleep_video_name
+                            closed_photo_path = cfg.output_dir / f"camera_closed_{now_str}.jpg"
+                            cv2.imwrite(str(closed_photo_path), last_valid_frame)
+                            logger.info("Kapanmadan onceki kare kaydedildi: %s", closed_photo_path)
 
                         send_alert_notification(
-                            "UYARI: 1 Dakikadır Uyku Halindesiniz!",
-                            f"Gözler kesintisiz 1 dakikadır kapalı tespit edildi! Video: '{sleep_video_name}'",
+                            "UYARI: Kamera 1 Dakikadır Engellendi!",
+                            "Kamera görüntüsü 1 dakikadır alınamıyor. Yeniden bağlanma deneniyor.",
                             cfg,
                         )
-                        voice.speak_async("Lütfen uyanın! Bir dakikadır uyku halindesiniz.")
-                        last_sleep_notification_time = current_time
-                else:
-                    sleep_start_time = None
+                        voice.speak_async("Uyarı! Kamera görüşü engellendi.")
+                        last_camera_loss_time = current_time
 
-                # --- 6. TETIKLEMELI MULTIPROCESSING YOLO HABERLESMESI ---
-                is_yolo_active = False
-                roi_rect: Optional[tuple[int, int, int, int]] = None
-                remaining_buf = 0.0
+                logger.warning(
+                    "Kamera baglantisi yok; %.1f saniye sonra yeniden baglanilacak...",
+                    cfg.camera_reconnect_delay_sec,
+                )
+                if stop_event.wait(cfg.camera_reconnect_delay_sec):
+                    break
 
-                if lip_center is not None and not is_camera_obstructed:
-                    roi_size = max(150, int(eye_distance * 2.2))
-                    half_sz = roi_size // 2
+                cap = open_camera(cfg)
+                if cap is not None:
+                    consecutive_read_failures = 0
+                    camera_loss_start_time = None
+                    logger.info("Kamera baglantisi yeniden kuruldu.")
+                continue
 
-                    rx1 = max(0, lip_center[0] - half_sz)
-                    ry1 = max(0, lip_center[1] - half_sz)
-                    rx2 = min(w, rx1 + roi_size)
-                    ry2 = min(h, ry1 + roi_size)
+            success, frame = cap.read()
+            if not success or frame is None:
+                consecutive_read_failures += 1
+                if camera_loss_start_time is None:
+                    camera_loss_start_time = current_time
 
-                    if rx2 - rx1 < roi_size and rx1 > 0:
-                        rx1 = max(0, rx2 - roi_size)
-                    if ry2 - ry1 < roi_size and ry1 > 0:
-                        ry1 = max(0, ry2 - roi_size)
-
-                    roi_rect = (rx1, ry1, rx2, ry2)
-
-                    if hand_pos is not None:
-                        hand_dist = calculate_distance(hand_pos, lip_center)
-                        if hand_dist <= (roi_size * 1.25):
-                            last_hand_near_mouth_time = current_time
-
-                    remaining_buf = max(0.0, cfg.yolo_buffer_window_sec - (current_time - last_hand_near_mouth_time))
-                    is_yolo_active = remaining_buf > 0.0
-
-                    if is_yolo_active and worker_proc is not None and worker_proc.is_alive():
-                        yolo_dispatch_counter += 1
-                        if yolo_dispatch_counter % cfg.yolo_frame_skip == 0 and yolo_in_queue.empty():
-                            mouth_crop = frame[ry1:ry2, rx1:rx2]
-                            cw = rx2 - rx1
-                            ch = ry2 - ry1
-                            if mouth_crop.size > 0:
-                                try:
-                                    yolo_in_queue.put_nowait((mouth_crop.copy(), cw, ch, rx1, ry1))
-                                except queue.Full:
-                                    pass
-                    else:
-                        yolo_dispatch_counter = 0
-
-                    # Non-blocking read of YOLO worker results
-                    try:
-                        detected_objects = yolo_out_queue.get_nowait()
-                        if detected_objects:
-                            last_seen_time = current_time
-                    except queue.Empty:
-                        pass
-
-                    if not is_yolo_active and (current_time - last_seen_time) > 0.5:
-                        detected_objects = []
-
-                # --- 7. SIGARA DOGRULAMA VE 15 DK COOLDOWN ---
-                is_currently_detected = bool(detected_objects) or ((current_time - last_seen_time) < 0.5)
-                best_score = 0.0
-
-                if is_currently_detected and not is_camera_obstructed and is_yolo_active:
-                    consecutive_detection_count += 1
-                    for _fx1, _fy1, _fx2, _fy2, _label, conf in detected_objects:
-                        if conf > best_score:
-                            best_score = conf
-                else:
-                    consecutive_detection_count = 0
-
-                cig_cooldown_remaining = max(0.0, cfg.cigarette_cooldown_sec - (current_time - last_cigarette_notification_time))
-                in_cig_cooldown = (current_time - last_cigarette_notification_time) < cfg.cigarette_cooldown_sec
-                is_cig_confirmed = consecutive_detection_count >= cfg.required_consecutive_frames
-
-                if is_cig_confirmed and not in_cig_cooldown and not recording_post_event:
-                    recording_post_event = True
-                    post_event_counter = 0
-                    event_timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                if consecutive_read_failures >= cfg.camera_max_consecutive_failures:
                     logger.warning(
-                        "SIGARA DOGRULANDI (guven=%%%.0f)! +5 saniyelik kanit videosu kaydediliyor...",
-                        best_score * 100.0,
+                        "Kamera kare okuma %d kez ust uste basarisiz oldu; cihaz sifirlaniyor.",
+                        consecutive_read_failures,
                     )
-                    voice.speak_async("Sigara kullanımı tespit edildi. Kayıt alınıyor.")
-
-                # --- 8. GUI vs HEADLESS CIKTI ---
-                if not cfg.headless_mode:
-                    _render_gui_overlays(
-                        frame=frame,
-                        h=h,
-                        w=w,
-                        fps=fps,
-                        config=cfg,
-                        has_face=has_face,
-                        is_camera_obstructed=is_camera_obstructed,
-                        block_reason=block_reason,
-                        block_duration=block_duration,
-                        eyes_closed=eyes_closed,
-                        avg_ear=avg_ear,
-                        sleep_duration=sleep_duration,
-                        in_sleep_cooldown=in_sleep_cooldown,
-                        sleep_cooldown_remaining=sleep_cooldown_remaining,
-                        roi_rect=roi_rect,
-                        is_yolo_active=is_yolo_active,
-                        remaining_buf=remaining_buf,
-                        detected_objects=detected_objects,
-                        is_cig_confirmed=is_cig_confirmed,
-                        best_score=best_score,
-                        consecutive_detection_count=consecutive_detection_count,
-                        in_cig_cooldown=in_cig_cooldown,
-                        cig_cooldown_remaining=cig_cooldown_remaining,
-                        recording_post_event=recording_post_event,
-                        post_event_counter=post_event_counter,
-                        last_saved_video_name=last_saved_video_name,
-                        hand_pos=hand_pos,
-                    )
-                    cv2.imshow("PuffGuard - Sigara & Uyku Takip Sistemi", frame)
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
-                        break
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    cap = None
+                    consecutive_read_failures = 0
                 else:
-                    # Periodic health heartbeat log in headless mode (no X11/OpenCV GUI calls)
-                    if (current_time - last_heartbeat_time) >= cfg.headless_heartbeat_sec:
-                        sensor_snapshot = sensor_manager.get_latest()
-                        state_label = (
-                            "OBSTRUCTED"
-                            if is_camera_obstructed
-                            else ("NO_FACE" if not has_face else "ACTIVE")
-                        )
-                        logger.info(
-                            "[HEARTBEAT] durum=%s fps=%d ear=%.2f yolo_aktif=%s buffer=%d/%d | %s",
-                            state_label,
-                            fps,
-                            avg_ear,
-                            is_yolo_active,
-                            len(frame_buffer),
-                            cfg.ring_buffer_maxlen,
-                            sensor_snapshot.summary(),
-                        )
-                        last_heartbeat_time = current_time
+                    if stop_event.wait(0.1):
+                        break
+                continue
 
-                # --- 9. HEDEF FPS SABITLEME (15-20 FPS CPU DENGESI) ---
-                elapsed = time.perf_counter() - loop_start
-                sleep_time = cfg.target_frame_interval - elapsed
-                if sleep_time > 0.001:
-                    time.sleep(sleep_time)
+            consecutive_read_failures = 0
+            camera_loss_start_time = None
+
+            # Ensure 640x480 geometry even if driver ignored CAP_PROP_FRAME_*
+            if frame.shape[1] != cfg.frame_width or frame.shape[0] != cfg.frame_height:
+                frame = cv2.resize(frame, (cfg.frame_width, cfg.frame_height))
+
+            frame = cv2.flip(frame, 1)
+            last_valid_frame = frame
+            h, w = frame.shape[:2]
+
+            frame_counter += 1
+            fps_frame_counter += 1
+
+            # Memory-friendly JPEG compressed ring buffer (10s)
+            ok_enc, enc_frame = cv2.imencode(
+                ".jpg",
+                frame,
+                [cv2.IMWRITE_JPEG_QUALITY, cfg.jpeg_quality],
+            )
+            if ok_enc:
+                frame_buffer.append(enc_frame)
+
+            # --- 2. SIGARA ICIN 5 SANIYE SONRASI KARE TOPLAMA VE MP4 KAYDI ---
+            if recording_post_event:
+                post_event_counter += 1
+                if post_event_counter >= cfg.post_event_frames_required:
+                    video_name = f"cigarette_video_10s_{event_timestamp_str}.mp4"
+                    video_path = cfg.output_dir / video_name
+                    save_fps = float(fps if fps >= 8 else cfg.target_fps)
+
+                    save_compressed_video_async(
+                        list(frame_buffer),
+                        video_path,
+                        width=w,
+                        height=h,
+                        fps=save_fps,
+                        event_name="10s SIGARA VIDEOSU",
+                    )
+                    last_saved_video_name = video_name
+
+                    sensor_snapshot = sensor_manager.get_latest()
+                    send_alert_notification(
+                        "Uyarı: Sigara Doğrulandı!",
+                        f"10 saniyelik video '{video_name}' kaydedildi. ({sensor_snapshot.summary()})",
+                        cfg,
+                    )
+
+                    last_cigarette_notification_time = time.time()
+                    recording_post_event = False
+                    post_event_counter = 0
+
+            # FPS hesaplama & periyodik GC
+            now_fps = time.time()
+            if now_fps - fps_start_time >= 1.0:
+                fps = fps_frame_counter
+                fps_frame_counter = 0
+                fps_start_time = now_fps
+                gc.collect()
+
+            # --- 3. FRAME SKIPPING: MEDIAPIPE (SOLUTIONS / TASKS) + OBSTRUCTION ---
+            if frame_counter % cfg.ai_frame_skip == 0:
+                face_lms = None
+                hand_lms = None
+                if mp_tracker.enabled:
+                    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    face_lms, hand_lms = mp_tracker.process(rgb_frame)
+                    del rgb_frame
+
+                cached_has_face = face_lms is not None
+
+                # Obstruction analysis (brightness + variance + Canny edges)
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                avg_brightness = float(np.mean(gray))
+                std_brightness = float(np.std(gray))
+                laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                edges = cv2.Canny(gray, 40, 120)
+                edge_count = int(np.count_nonzero(edges))
+
+                if cached_has_face:
+                    cached_is_obstructed = False
+                    cached_block_reason = ""
+                elif avg_brightness < cfg.brightness_obstruction_threshold:
+                    cached_is_obstructed = True
+                    cached_block_reason = "Karartma / Siyah Kapak"
+                elif edge_count < cfg.edge_count_threshold and (
+                    std_brightness < 14.0 or laplacian_var < 25.0
+                ):
+                    cached_is_obstructed = True
+                    cached_block_reason = "Kagit / Lense Yapisik Engel"
+                else:
+                    cached_is_obstructed = False
+                    cached_block_reason = ""
+
+                del gray, edges
+
+                cached_lip_center = None
+                cached_eyes_closed = False
+
+                if face_lms is not None:
+                    p_left_eye = (face_lms[33].x * w, face_lms[33].y * h)
+                    p_right_eye = (face_lms[263].x * w, face_lms[263].y * h)
+                    cached_eye_distance = calculate_distance(p_left_eye, p_right_eye)
+
+                    lip_x = [int(face_lms[idx].x * w) for idx in LIP_LANDMARK_INDICES]
+                    lip_y = [int(face_lms[idx].y * h) for idx in LIP_LANDMARK_INDICES]
+                    if lip_x and lip_y:
+                        cached_lip_center = (sum(lip_x) // len(lip_x), sum(lip_y) // len(lip_y))
+
+                    left_ear = calculate_ear(LEFT_EYE_INDICES, face_lms, w, h)
+                    right_ear = calculate_ear(RIGHT_EYE_INDICES, face_lms, w, h)
+                    cached_avg_ear = (left_ear + right_ear) / 2.0
+                    cached_eyes_closed = cached_avg_ear < cfg.ear_threshold
+
+                cached_hand_pos = None
+                if hand_lms is not None:
+                    index_tip = hand_lms[INDEX_FINGER_TIP_INDEX]
+                    cached_hand_pos = (int(index_tip.x * w), int(index_tip.y * h))
+
+            has_face = cached_has_face
+            is_camera_obstructed = cached_is_obstructed
+            block_reason = cached_block_reason
+            lip_center = cached_lip_center
+            eye_distance = cached_eye_distance
+            avg_ear = cached_avg_ear
+            eyes_closed = cached_eyes_closed
+            hand_pos = cached_hand_pos
+
+            # --- 4. KAMERA ENGELLEME SAYACI (1 DAKIKA) ---
+            block_duration = 0.0
+            if is_camera_obstructed:
+                if block_start_time is None:
+                    block_start_time = current_time
+                block_duration = current_time - block_start_time
+
+                if block_duration >= cfg.block_duration_req_sec:
+                    if (current_time - last_blocked_notification_time) >= cfg.security_cooldown_sec:
+                        now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        blocked_photo_name = f"camera_blocked_{now_str}.jpg"
+                        blocked_photo_path = cfg.output_dir / blocked_photo_name
+                        cv2.imwrite(str(blocked_photo_path), frame)
+                        logger.info("Kamera engelleme fotografi kaydedildi: %s", blocked_photo_path)
+
+                        send_alert_notification(
+                            "UYARI: Kamera Önü Engellendi!",
+                            f"Kamera görüşü 1 dakikadır kapalı/engelli ({block_reason}). Fotoğraf: {blocked_photo_name}",
+                            cfg,
+                        )
+                        voice.speak_async("Uyarı! Kamera görüşü engellendi.")
+                        last_blocked_notification_time = current_time
+            else:
+                block_start_time = None
+
+            # --- 5. UYKU SAYACI (1 DAKIKA) ---
+            sleep_cooldown_remaining = max(0.0, cfg.sleep_cooldown_sec - (current_time - last_sleep_notification_time))
+            in_sleep_cooldown = (current_time - last_sleep_notification_time) < cfg.sleep_cooldown_sec
+
+            sleep_duration = 0.0
+            if mp_tracker.enabled and eyes_closed and not is_camera_obstructed and has_face:
+                if sleep_start_time is None:
+                    sleep_start_time = current_time
+                sleep_duration = current_time - sleep_start_time
+
+                if sleep_duration >= cfg.sleep_duration_req_sec and not in_sleep_cooldown:
+                    now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    sleep_video_name = f"sleep_alert_{now_str}.mp4"
+                    sleep_video_path = cfg.output_dir / sleep_video_name
+                    save_fps = float(fps if fps >= 8 else cfg.target_fps)
+
+                    save_compressed_video_async(
+                        list(frame_buffer),
+                        sleep_video_path,
+                        width=w,
+                        height=h,
+                        fps=save_fps,
+                        event_name="1 DAKIKALIK UYKU VIDEOSU",
+                    )
+                    last_saved_video_name = sleep_video_name
+
+                    send_alert_notification(
+                        "UYARI: 1 Dakikadır Uyku Halindesiniz!",
+                        f"Gözler kesintisiz 1 dakikadır kapalı tespit edildi! Video: '{sleep_video_name}'",
+                        cfg,
+                    )
+                    voice.speak_async("Lütfen uyanın! Bir dakikadır uyku halindesiniz.")
+                    last_sleep_notification_time = current_time
+            else:
+                sleep_start_time = None
+
+            # --- 6. TETIKLEMELI MULTIPROCESSING YOLO HABERLESMESI (+ YOLOv8-ONLY FALLBACK) ---
+            is_yolo_active = False
+            roi_rect: Optional[tuple[int, int, int, int]] = None
+            remaining_buf = 0.0
+
+            if not is_camera_obstructed:
+                if mp_tracker.enabled:
+                    if lip_center is not None:
+                        roi_size = max(150, int(eye_distance * 2.2))
+                        half_sz = roi_size // 2
+
+                        rx1 = max(0, lip_center[0] - half_sz)
+                        ry1 = max(0, lip_center[1] - half_sz)
+                        rx2 = min(w, rx1 + roi_size)
+                        ry2 = min(h, ry1 + roi_size)
+
+                        if rx2 - rx1 < roi_size and rx1 > 0:
+                            rx1 = max(0, rx2 - roi_size)
+                        if ry2 - ry1 < roi_size and ry1 > 0:
+                            ry1 = max(0, ry2 - roi_size)
+
+                        roi_rect = (rx1, ry1, rx2, ry2)
+
+                        if hand_pos is not None:
+                            hand_dist = calculate_distance(hand_pos, lip_center)
+                            if hand_dist <= (roi_size * 1.25):
+                                last_hand_near_mouth_time = current_time
+
+                        remaining_buf = max(0.0, cfg.yolo_buffer_window_sec - (current_time - last_hand_near_mouth_time))
+                        is_yolo_active = remaining_buf > 0.0
+                else:
+                    # Graceful fallback: MediaPipe disabled -> run YOLOv8 directly on full frame
+                    roi_rect = (0, 0, w, h)
+                    is_yolo_active = True
+
+                if is_yolo_active and roi_rect is not None and worker_proc is not None and worker_proc.is_alive():
+                    yolo_dispatch_counter += 1
+                    if yolo_dispatch_counter % cfg.yolo_frame_skip == 0 and yolo_in_queue.empty():
+                        rx1, ry1, rx2, ry2 = roi_rect
+                        roi_crop = frame[ry1:ry2, rx1:rx2]
+                        cw = rx2 - rx1
+                        ch = ry2 - ry1
+                        if roi_crop.size > 0:
+                            try:
+                                yolo_in_queue.put_nowait((roi_crop.copy(), cw, ch, rx1, ry1))
+                            except queue.Full:
+                                pass
+                else:
+                    yolo_dispatch_counter = 0
+
+                # Non-blocking read of YOLO worker results
+                try:
+                    detected_objects = yolo_out_queue.get_nowait()
+                    if detected_objects:
+                        last_seen_time = current_time
+                except queue.Empty:
+                    pass
+
+                if not is_yolo_active and (current_time - last_seen_time) > 0.5:
+                    detected_objects = []
+
+            # --- 7. SIGARA DOGRULAMA VE 15 DK COOLDOWN ---
+            is_currently_detected = bool(detected_objects) or ((current_time - last_seen_time) < 0.5)
+            best_score = 0.0
+
+            if is_currently_detected and not is_camera_obstructed and is_yolo_active:
+                consecutive_detection_count += 1
+                for _fx1, _fy1, _fx2, _fy2, _label, conf in detected_objects:
+                    if conf > best_score:
+                        best_score = conf
+            else:
+                consecutive_detection_count = 0
+
+            cig_cooldown_remaining = max(0.0, cfg.cigarette_cooldown_sec - (current_time - last_cigarette_notification_time))
+            in_cig_cooldown = (current_time - last_cigarette_notification_time) < cfg.cigarette_cooldown_sec
+            is_cig_confirmed = consecutive_detection_count >= cfg.required_consecutive_frames
+
+            if is_cig_confirmed and not in_cig_cooldown and not recording_post_event:
+                recording_post_event = True
+                post_event_counter = 0
+                event_timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                logger.warning(
+                    "SIGARA DOGRULANDI (guven=%%%.0f)! +5 saniyelik kanit videosu kaydediliyor...",
+                    best_score * 100.0,
+                )
+                voice.speak_async("Sigara kullanımı tespit edildi. Kayıt alınıyor.")
+
+            # --- 8. GUI vs HEADLESS CIKTI ---
+            if not cfg.headless_mode:
+                _render_gui_overlays(
+                    frame=frame,
+                    h=h,
+                    w=w,
+                    fps=fps,
+                    config=cfg,
+                    has_face=has_face,
+                    is_camera_obstructed=is_camera_obstructed,
+                    block_reason=block_reason,
+                    block_duration=block_duration,
+                    eyes_closed=eyes_closed,
+                    avg_ear=avg_ear,
+                    sleep_duration=sleep_duration,
+                    in_sleep_cooldown=in_sleep_cooldown,
+                    sleep_cooldown_remaining=sleep_cooldown_remaining,
+                    roi_rect=roi_rect,
+                    is_yolo_active=is_yolo_active,
+                    remaining_buf=remaining_buf,
+                    detected_objects=detected_objects,
+                    is_cig_confirmed=is_cig_confirmed,
+                    best_score=best_score,
+                    consecutive_detection_count=consecutive_detection_count,
+                    in_cig_cooldown=in_cig_cooldown,
+                    cig_cooldown_remaining=cig_cooldown_remaining,
+                    recording_post_event=recording_post_event,
+                    post_event_counter=post_event_counter,
+                    last_saved_video_name=last_saved_video_name,
+                    hand_pos=hand_pos,
+                )
+                cv2.imshow("PuffGuard - Sigara & Uyku Takip Sistemi", frame)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+            else:
+                # Periodic health heartbeat log in headless mode (no X11/OpenCV GUI calls)
+                if (current_time - last_heartbeat_time) >= cfg.headless_heartbeat_sec:
+                    sensor_snapshot = sensor_manager.get_latest()
+                    if is_camera_obstructed:
+                        state_label = "OBSTRUCTED"
+                    elif not mp_tracker.enabled:
+                        state_label = "YOLO_ONLY"
+                    elif not has_face:
+                        state_label = "NO_FACE"
+                    else:
+                        state_label = "ACTIVE"
+                    logger.info(
+                        "[HEARTBEAT] durum=%s mp=%s fps=%d ear=%.2f yolo_aktif=%s buffer=%d/%d | %s",
+                        state_label,
+                        mp_tracker.backend,
+                        fps,
+                        avg_ear,
+                        is_yolo_active,
+                        len(frame_buffer),
+                        cfg.ring_buffer_maxlen,
+                        sensor_snapshot.summary(),
+                    )
+                    last_heartbeat_time = current_time
+
+            # --- 9. HEDEF FPS SABITLEME (15-20 FPS CPU DENGESI) ---
+            elapsed = time.perf_counter() - loop_start
+            sleep_time = cfg.target_frame_interval - elapsed
+            if sleep_time > 0.001:
+                time.sleep(sleep_time)
 
     finally:
         logger.info("Kaynaklar temizleniyor...")
+        mp_tracker.close()
         sensor_manager.stop()
 
         if worker_proc is not None:

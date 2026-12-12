@@ -17,6 +17,7 @@ __pycache__/
 *.onnx
 *.engine
 *.tflite
+*.task
 *_ncnn_model/
 
 # Sistem Loglari

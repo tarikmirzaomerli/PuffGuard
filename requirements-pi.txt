@@ -6,6 +6,11 @@
 #   sudo apt install -y python3-picamera2
 # and create your venv with system packages enabled:
 #   python3 -m venv --system-site-packages .venv
+#
+# NOTE (MediaPipe 0.10.x & 1.x compatibility):
+# PuffGuard automatically uses `mp.solutions` when available and switches to
+# `mediapipe.tasks.python.vision` (FaceLandmarker/HandLandmarker) on newer
+# releases, auto-caching `.task` models locally with YOLOv8-only fallback.
 
 opencv-python-headless>=4.8.0,<5.0.0
 mediapipe>=0.10.14
