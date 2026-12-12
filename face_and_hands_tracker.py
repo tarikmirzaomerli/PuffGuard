@@ -516,11 +516,20 @@ class MediaPipeTracker:
 
 
 class Picamera2Camera:
-    """OpenCV-compatible wrapper around Raspberry Pi Picamera2 (CSI / OV5647)."""
+    """OpenCV-compatible wrapper around Raspberry Pi Picamera2 (CSI / OV5647).
 
-    def __init__(self, width: int = 640, height: int = 480) -> None:
+    Note on color channels:
+    In libcamera/Picamera2, requesting `format="RGB888"` produces 3-channel
+    memory-ordered `[B, G, R]` frames, which directly matches OpenCV and
+    Ultralytics YOLOv8's expected BGR NumPy input (Ultralytics converts BGR->RGB
+    internally during preprocess, while MediaPipe explicitly receives
+    `cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)`).
+    """
+
+    def __init__(self, width: int = 640, height: int = 480, swap_rb: bool = False) -> None:
         self._picam2: Optional[Any] = None
         self._opened = False
+        self._swap_rb = swap_rb
         try:
             picam2 = Picamera2()
             preview_config = picam2.create_preview_configuration(
@@ -543,8 +552,16 @@ class Picamera2Camera:
             return False, None
         try:
             frame = self._picam2.capture_array()
-            ret = frame is not None and getattr(frame, "size", 0) > 0
-            return ret, (frame if ret else None)
+            if frame is None or getattr(frame, "size", 0) == 0:
+                return False, None
+
+            # Guarantee 3-channel contiguous uint8 BGR for OpenCV & Ultralytics YOLOv8
+            if frame.ndim == 3 and frame.shape[2] == 4:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+            if self._swap_rb:
+                frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            frame = np.ascontiguousarray(frame)
+            return True, frame
         except Exception as exc:
             logger.warning("Picamera2 kare yakalama hatasi: %s", exc)
             return False, None
@@ -568,11 +585,16 @@ def open_camera(config: PuffGuardConfig) -> Optional[Any]:
     """Open camera via Picamera2 (Raspberry Pi CSI) if available, else OpenCV VideoCapture."""
     if Picamera2 is not None:
         try:
-            cam = Picamera2Camera(width=config.frame_width, height=config.frame_height)
+            cam = Picamera2Camera(
+                width=config.frame_width,
+                height=config.frame_height,
+                swap_rb=config.picamera2_swap_rb,
+            )
             logger.info(
-                "Kamera acildi (Picamera2 CSI) -> cozunurluk=%dx%d, format=RGB888, hedef_fps=%d",
+                "Kamera acildi (Picamera2 CSI) -> cozunurluk=%dx%d, format=RGB888(BGR), swap_rb=%s, hedef_fps=%d",
                 config.frame_width,
                 config.frame_height,
+                config.picamera2_swap_rb,
                 config.target_fps,
             )
             return cam
@@ -707,9 +729,14 @@ def yolo_multiprocess_worker(
                 for box in r.boxes:
                     conf = float(box.conf[0])
                     cls_id = int(box.cls[0])
-                    cls_name = str(names.get(cls_id, "cigarette")).strip().lower()
+                    if names:
+                        cls_name = str(names.get(cls_id, "")).strip().lower()
+                        is_target_class = cls_name in allowed_set
+                    else:
+                        cls_name = "cigarette"
+                        is_target_class = cls_id == 0
 
-                    if (cls_name in allowed_set or cls_id == 0) and conf >= confidence_threshold:
+                    if is_target_class and conf >= confidence_threshold:
                         bx1, by1, bx2, by2 = map(int, box.xyxy[0])
                         fx1 = offset_x + int(bx1 * scale_x)
                         fy1 = offset_y + int(by1 * scale_y)
@@ -886,6 +913,58 @@ def _render_gui_overlays(
     cv2.putText(frame, status_text, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.40, system_status_color, 1)
 
 
+def update_cigarette_detection_state(
+    fresh_yolo_result: Optional[list[tuple[int, int, int, int, str, float]]],
+    detected_objects: list[tuple[int, int, int, int, str, float]],
+    best_score: float,
+    consecutive_detection_count: int,
+    last_seen_time: float,
+    current_time: float,
+    is_yolo_active: bool,
+    is_camera_obstructed: bool,
+    min_yolo_conf: float,
+    required_consecutive_detections: int,
+    stale_timeout_sec: float,
+) -> tuple[list[tuple[int, int, int, int, str, float]], float, int, float, bool]:
+    """Update smoking confirmation state strictly from real YOLOv8 detections.
+
+    Invariants:
+    - Hand-near-mouth proximity alone (`is_yolo_active=True`) NEVER increments
+      `consecutive_detection_count` and NEVER confirms smoking.
+    - Only fresh YOLOv8 outputs containing at least one target detection with
+      `conf >= min_yolo_conf` increment the confirmation counter.
+    - `is_cig_confirmed` is strictly False unless `best_score >= min_yolo_conf`,
+      `detected_objects` is non-empty, and `consecutive_detection_count >= required`.
+    """
+    if is_camera_obstructed or not is_yolo_active:
+        return [], 0.0, 0, last_seen_time, False
+
+    if fresh_yolo_result is not None:
+        valid_detections = [box for box in fresh_yolo_result if float(box[5]) >= min_yolo_conf]
+        if valid_detections:
+            detected_objects = valid_detections
+            best_score = max(float(box[5]) for box in valid_detections)
+            last_seen_time = current_time
+            consecutive_detection_count += 1
+        else:
+            detected_objects = []
+            best_score = 0.0
+            consecutive_detection_count = 0
+    elif detected_objects and (current_time - last_seen_time) > stale_timeout_sec:
+        detected_objects = []
+        best_score = 0.0
+        consecutive_detection_count = 0
+
+    is_cig_confirmed = (
+        is_yolo_active
+        and not is_camera_obstructed
+        and bool(detected_objects)
+        and best_score >= min_yolo_conf
+        and consecutive_detection_count >= required_consecutive_detections
+    )
+    return detected_objects, best_score, consecutive_detection_count, last_seen_time, is_cig_confirmed
+
+
 def main(config: Optional[PuffGuardConfig] = None) -> None:
     """Run the PuffGuard monitoring loop."""
     cfg = config or PuffGuardConfig()
@@ -942,13 +1021,14 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
     worker_proc: Optional[Any] = None
 
     if candidate_strs:
+        effective_yolo_conf = max(cfg.yolo_confidence, cfg.min_yolo_conf)
         worker_proc = mp_ctx.Process(
             target=yolo_multiprocess_worker,
             args=(
                 yolo_in_queue,
                 yolo_out_queue,
                 candidate_strs,
-                cfg.yolo_confidence,
+                effective_yolo_conf,
                 cfg.yolo_input_size,
                 cfg.allowed_classes,
                 cfg.worker_cpu_threads,
@@ -988,6 +1068,7 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
     consecutive_read_failures = 0
 
     detected_objects: list[tuple[int, int, int, int, str, float]] = []
+    best_score = 0.0
     last_seen_time = 0.0
 
     # Cached MediaPipe state across skipped frames
@@ -1275,6 +1356,7 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
             is_yolo_active = False
             roi_rect: Optional[tuple[int, int, int, int]] = None
             remaining_buf = 0.0
+            fresh_yolo_result: Optional[list[tuple[int, int, int, int, str, float]]] = None
 
             if not is_camera_obstructed:
                 if mp_tracker.enabled:
@@ -1321,34 +1403,46 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                 else:
                     yolo_dispatch_counter = 0
 
-                # Non-blocking read of YOLO worker results
+                # Non-blocking read of fresh YOLO worker output
                 try:
-                    detected_objects = yolo_out_queue.get_nowait()
-                    if detected_objects:
-                        last_seen_time = current_time
+                    fresh_yolo_result = yolo_out_queue.get_nowait()
                 except queue.Empty:
                     pass
 
-                if not is_yolo_active and (current_time - last_seen_time) > 0.5:
-                    detected_objects = []
+            if is_camera_obstructed or not is_yolo_active:
+                # Drain any stale queued YOLO output once trigger ends or camera is blocked
+                try:
+                    while True:
+                        yolo_out_queue.get_nowait()
+                except queue.Empty:
+                    pass
 
-            # --- 7. SIGARA DOGRULAMA VE 15 DK COOLDOWN ---
-            is_currently_detected = bool(detected_objects) or ((current_time - last_seen_time) < 0.5)
-            best_score = 0.0
-
-            if is_currently_detected and not is_camera_obstructed and is_yolo_active:
-                consecutive_detection_count += 1
-                for _fx1, _fy1, _fx2, _fy2, _label, conf in detected_objects:
-                    if conf > best_score:
-                        best_score = conf
-            else:
-                consecutive_detection_count = 0
+            # --- 7. SIGARA DOGRULAMA VE 15 DK COOLDOWN (SADECE GERCEK YOLO TESPITI ILE) ---
+            min_yolo_conf = max(cfg.yolo_confidence, cfg.min_yolo_conf)
+            (
+                detected_objects,
+                best_score,
+                consecutive_detection_count,
+                last_seen_time,
+                is_cig_confirmed,
+            ) = update_cigarette_detection_state(
+                fresh_yolo_result=fresh_yolo_result,
+                detected_objects=detected_objects,
+                best_score=best_score,
+                consecutive_detection_count=consecutive_detection_count,
+                last_seen_time=last_seen_time,
+                current_time=current_time,
+                is_yolo_active=is_yolo_active,
+                is_camera_obstructed=is_camera_obstructed,
+                min_yolo_conf=min_yolo_conf,
+                required_consecutive_detections=cfg.required_consecutive_frames,
+                stale_timeout_sec=cfg.detection_stale_timeout_sec,
+            )
 
             cig_cooldown_remaining = max(0.0, cfg.cigarette_cooldown_sec - (current_time - last_cigarette_notification_time))
             in_cig_cooldown = (current_time - last_cigarette_notification_time) < cfg.cigarette_cooldown_sec
-            is_cig_confirmed = consecutive_detection_count >= cfg.required_consecutive_frames
 
-            if is_cig_confirmed and not in_cig_cooldown and not recording_post_event:
+            if is_cig_confirmed and best_score >= min_yolo_conf and not in_cig_cooldown and not recording_post_event:
                 recording_post_event = True
                 post_event_counter = 0
                 event_timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")

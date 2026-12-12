@@ -62,14 +62,18 @@ class PuffGuardConfig:
     target_fps: int = 18  # Stable 15-20 FPS range for low Pi 5 CPU usage
     camera_reconnect_delay_sec: float = 2.0
     camera_max_consecutive_failures: int = 5
+    # Picamera2 "RGB888" yields memory-ordered [B, G, R] matching OpenCV/Ultralytics BGR.
+    # Set PUFFGUARD_PICAMERA2_SWAP_RB=1 only if a custom sensor/ISP format outputs RGB.
+    picamera2_swap_rb: bool = _parse_bool_env("PUFFGUARD_PICAMERA2_SWAP_RB", False)
 
     # Frame skipping & AI cadence
     ai_frame_skip: int = 3       # Run MediaPipe FaceMesh + Hands every 3rd frame (~6 Hz at 18 FPS)
     yolo_frame_skip: int = 2     # Throttle YOLO dispatch while mouth-trigger is active
     yolo_input_size: int = 320
     yolo_confidence: float = 0.50
+    min_yolo_conf: float = 0.50  # Hard minimum YOLOv8 confidence required to confirm smoking
     yolo_buffer_window_sec: float = 3.0
-    allowed_classes: tuple[str, ...] = ("cigarette",)
+    allowed_classes: tuple[str, ...] = ("cigarette", "vape", "e-cigarette")
 
     # Model priority order (NCNN dir -> ONNX -> PyTorch fallback)
     model_candidates: tuple[str, ...] = (
@@ -84,7 +88,9 @@ class PuffGuardConfig:
     jpeg_quality: int = 70
 
     # Smoking confirmation & cooldown
-    required_consecutive_frames: int = 6       # ~0.35-0.4s confirmation at 18 FPS
+    # Counts REAL consecutive positive YOLOv8 inferences (>= min_yolo_conf), never empty/stale frames
+    required_consecutive_frames: int = 3
+    detection_stale_timeout_sec: float = 1.5
     cigarette_cooldown_sec: float = 900.0      # 15 minutes
 
     # Drowsiness (EAR) detection
