@@ -46,6 +46,11 @@ from config import (
 from sensors import create_sensor_manager
 
 try:
+    from picamera2 import Picamera2
+except ImportError:
+    Picamera2 = None
+
+try:
     import torch
 except Exception:
     torch = None
@@ -287,10 +292,73 @@ def calculate_ear(eye_points: list[int], landmarks: Any, width: int, height: int
     return (v1 + v2) / (2.0 * h)
 
 
-def open_camera(config: PuffGuardConfig) -> Optional[cv2.VideoCapture]:
-    """Open camera via standard cross-platform backend (V4L2 on Linux, default on Windows)."""
+class Picamera2Camera:
+    """OpenCV-compatible wrapper around Raspberry Pi Picamera2 (CSI / OV5647)."""
+
+    def __init__(self, width: int = 640, height: int = 480) -> None:
+        self._picam2: Optional[Any] = None
+        self._opened = False
+        try:
+            picam2 = Picamera2()
+            preview_config = picam2.create_preview_configuration(
+                main={"size": (width, height), "format": "RGB888"}
+            )
+            picam2.configure(preview_config)
+            picam2.start()
+            self._picam2 = picam2
+            self._opened = True
+        except Exception:
+            self._picam2 = locals().get("picam2")
+            self.release()
+            raise
+
+    def isOpened(self) -> bool:
+        return self._opened and self._picam2 is not None
+
+    def read(self) -> tuple[bool, Optional[np.ndarray]]:
+        if not self.isOpened():
+            return False, None
+        try:
+            frame = self._picam2.capture_array()
+            ret = frame is not None and getattr(frame, "size", 0) > 0
+            return ret, (frame if ret else None)
+        except Exception as exc:
+            logger.warning("Picamera2 kare yakalama hatasi: %s", exc)
+            return False, None
+
+    def release(self) -> None:
+        self._opened = False
+        picam2 = self._picam2
+        self._picam2 = None
+        if picam2 is not None:
+            try:
+                picam2.stop()
+            except Exception:
+                pass
+            try:
+                picam2.close()
+            except Exception:
+                pass
+
+
+def open_camera(config: PuffGuardConfig) -> Optional[Any]:
+    """Open camera via Picamera2 (Raspberry Pi CSI) if available, else OpenCV VideoCapture."""
+    if Picamera2 is not None:
+        try:
+            cam = Picamera2Camera(width=config.frame_width, height=config.frame_height)
+            logger.info(
+                "Kamera acildi (Picamera2 CSI) -> cozunurluk=%dx%d, format=RGB888, hedef_fps=%d",
+                config.frame_width,
+                config.frame_height,
+                config.target_fps,
+            )
+            return cam
+        except Exception as exc:
+            logger.error("Picamera2 acilma hatasi: %s", exc)
+            return None
+
     try:
-        # No Windows-only CAP_DSHOW flags; works cleanly with Linux V4L2 (/dev/video0)
+        # Standard cross-platform OpenCV capture (Windows fallback / USB V4L2)
         cap = cv2.VideoCapture(config.camera_index)
         if not cap.isOpened():
             cap.release()
@@ -308,7 +376,7 @@ def open_camera(config: PuffGuardConfig) -> Optional[cv2.VideoCapture]:
         actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         actual_fps = cap.get(cv2.CAP_PROP_FPS)
         logger.info(
-            "Kamera acildi (index=%d) -> cozunurluk=%dx%d, bildirim_fps=%.1f, hedef_fps=%d",
+            "Kamera acildi (OpenCV VideoCapture, index=%d) -> cozunurluk=%dx%d, bildirim_fps=%.1f, hedef_fps=%d",
             config.camera_index,
             actual_w,
             actual_h,
@@ -718,7 +786,7 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
     cached_block_reason = ""
     cached_hand_pos: Optional[tuple[int, int]] = None
 
-    cap: Optional[cv2.VideoCapture] = open_camera(cfg)
+    cap: Optional[Any] = open_camera(cfg)
     if cap is None:
         logger.warning(
             "Baslangicta kamera acilamadi (index=%d). Her %.1fs yeniden baglanilmaya calisilacak.",

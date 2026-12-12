@@ -1,5 +1,11 @@
 # Raspberry Pi 5 (Raspberry Pi OS 64-bit / Debian Bookworm ARM64, Python 3.11+)
 # Headless dependencies only — no X11/Qt GUI or Windows-specific packages
+#
+# NOTE (CSI Camera / OV5647):
+# Do NOT install `picamera2` via pip. Install the system package instead:
+#   sudo apt install -y python3-picamera2
+# and create your venv with system packages enabled:
+#   python3 -m venv --system-site-packages .venv
 
 opencv-python-headless>=4.8.0,<5.0.0
 mediapipe>=0.10.14

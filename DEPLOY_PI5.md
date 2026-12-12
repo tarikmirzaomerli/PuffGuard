@@ -10,7 +10,7 @@ Bu rehber, **PuffGuard** uygulamasını monitörsüz (**headless**) çalışan *
 sudo apt update && sudo apt upgrade -y
 sudo apt install -y \
   python3-venv python3-dev git \
-  v4l-utils ffmpeg libopenblas-dev \
+  python3-picamera2 v4l-utils ffmpeg libopenblas-dev \
   espeak-ng alsa-utils
 ```
 
@@ -37,7 +37,7 @@ USB kamera genellikle `/dev/video0` (`--camera 0`) olarak görünür. Farklı bi
 git clone https://github.com/tarikmirzaomerli/PuffGuard.git
 cd PuffGuard
 
-python3 -m venv .venv
+python3 -m venv --system-site-packages .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements-pi.txt
