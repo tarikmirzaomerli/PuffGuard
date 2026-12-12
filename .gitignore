@@ -17,6 +17,11 @@ __pycache__/
 *.onnx
 *.engine
 *.tflite
+*_ncnn_model/
+
+# Sistem Loglari
+puffguard.log
+puffguard.log.*
 
 # Kaydedilen Kanit Videolari ve Fotograflar
 cigarettes-foto/

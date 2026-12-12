@@ -1,62 +1,83 @@
 ﻿# PuffGuard - AI-Powered Smoking, Drowsiness & Obstruction Detection System 🚬😴🛡️🗣️
 
-Laptop kamerası üzerinden gerçek zamanlı **sigara tüketimi**, **el-ağız hareketi**, **uyku/uyuşukluk (drowsiness)** ve **kamera güvenlik durumunu** takip eden; masaüstü bildirimi gönderip **Türkçe sesli ikaz** veren ve tespit anında otomatik video kaydı alan çok amaçlı hibrit yapay zeka sistemi.
+Windows masaüstü ve monitörsüz (**headless**) **Raspberry Pi 5 (64-bit ARM64)** ortamları için tasarlanmış; gerçek zamanlı **sigara tüketimi**, **el-ağız hareketi**, **uyku/uyuşukluk (drowsiness)** ve **kamera güvenlik durumunu** takip eden, güvenli loglama ve yerel **Türkçe sesli ikaz** sunan hibrit yapay zeka sistemi.
 
 ---
 
 ## ✨ Özellikler
 
-### 1. 🚬 Sigara Tespiti (İki Aşamalı Hibrit Model)
-- **1. Aşama:** MediaPipe Face Mesh ile hafif ve CPU dostu dudak ve el takibi.
-- **2. Aşama:** Ağız bölgesi etrafında çalışan yerel YOLOv8 ile yüksek doğruluklu sigara tespiti (`conf >= %65`).
-- **Dinamik 2.2x ROI:** Yüzün kameraya olan mesafesine göre otomatik büyüyüp küçülen adaptif ağız kırpma alanı.
-- **Gecikmeli Video Kaydı:** Sigara tespit edildiğinde olayın **5 saniye öncesini ve 5 saniye sonrasını** kapsayan toplam 10 saniyelik MP4 video kaydı (`cigarette_video_10s_YYYYMMDD_HHMMSS.mp4`).
-- **15 Dakikalık (900 sn) Cooldown:** Üst üste bildirim yağmurunu önleyen bağımsız soğuma süresi.
+### 1. 🚬 Sigara Tespiti (İki Aşamalı Hibrit & Multiprocessing Mimari)
+- **1. Aşama:** MediaPipe Face Mesh & Hands ile hafif ve çerçeve atlamalı (frame-skipping) dudak ve el takibi.
+- **2. Aşama:** El ağız bölgesine yaklaştığında tetiklenen, ayrı bir `spawn` arka plan sürecinde çalışan yerel YOLOv8 çıkarımı (`imgsz=320`, `conf >= %50`).
+- **Esnek Model Yükleyici:** Sırasıyla `best_ncnn_model/` (ARM64) → `best.onnx` (ONNX Runtime) → `best.pt` (PyTorch fallback) formatlarını otomatik algılar ve yükler.
+- **Dinamik 2.2x ROI:** Yüzün kameraya olan mesafesine göre otomatik ölçeklenen adaptif ağız kırpma alanı.
+- **Bellek Dostu 10 Saniyelik Video Kaydı:** JPEG sıkıştırmalı `deque` ring-buffer ile olayın **5 saniye öncesi + 5 saniye sonrasını** kapsayan 10 saniyelik MP4 kaydı (`cigarette_video_10s_YYYYMMDD_HHMMSS.mp4`).
+- **15 Dakikalık (900 sn) Cooldown:** Üst üste bildirim yağmurunu önleyen soğuma süresi.
 - **🗣️ Sesli İkaz:** *"Sigara kullanımı tespit edildi. Kayıt alınıyor."*
 
 ### 2. 😴 Uyku & Uyuşukluk Tespiti (1 Dakika Kuralı & EAR Analizi)
 - MediaPipe yüz nirengi noktaları üzerinden **EAR (Eye Aspect Ratio)** değerini gerçek zamanlı hesaplar (`EAR < 0.20` ise göz kapalı).
-- **1 Dakikalık (60 Saniye) Kesintisiz Alarm:** Gözler aralıksız **1 dakika (60 saniye)** boyunca kapalı kaldığında **"UYARI: 1 Dakikadır Uyku Halindesiniz!"** masaüstü uyarısı gönderilir. Göz 1 dakika dolmadan açılırsa sayaç hemen sıfırlanır.
-- **Kanıt Videosu:** Olay anının 10 saniyelik videosu `sleep_alert_YYYYMMDD_HHMMSS.mp4` adıyla kaydedilir.
-- **2 Dakikalık (120 sn) Cooldown:** Uyku alarmları için bağımsız 2 dakikalık soğuma süresi.
+- **1 Dakikalık (60 Saniye) Kesintisiz Alarm:** Gözler aralıksız 60 saniye kapalı kaldığında alarm tetiklenir ve 10 saniyelik kanıt videosu (`sleep_alert_YYYYMMDD_HHMMSS.mp4`) kaydedilir.
+- **2 Dakikalık (120 sn) Cooldown:** Uyku alarmları için bağımsız soğuma süresi.
 - **🗣️ Sesli İkaz:** *"Lütfen uyanın! Bir dakikadır uyku halindesiniz."*
 
-### 3. 🛡️ Kamera Güvenlik ve Engel Kontrolü (Canny Kenar Analizi)
-- Kameranın kapatılması, kağıt/bezle engellenmesi veya karartılması durumunda anında alarm vermek yerine kesintisiz **1 dakika (60 saniye)** beklenir; engelleme sürerse **"UYARI: Kamera Önü Engellendi!"** bildirimi atılır ve son durum kaydı alınır.
-- **Boş Oda / Masadan Kalkma:** Yüz görünmese bile odanın arka planı aydınlıksa sistem beklemede kalır, yanlış alarm vermez.
-- **2 Dakikalık (120 sn) Cooldown:** Güvenlik alarmları için bağımsız 2 dakikalık soğuma süresi.
+### 3. 🛡️ Kamera Güvenlik, Engel Kontrolü & Fail-Safe Yeniden Bağlanma
+- **Canny Kenar & Parlaklık Analizi:** Kameranın kapatılması, kağıt/bezle engellenmesi veya karartılması 60 saniye sürerse alarm verir ve kanıt fotoğrafı kaydeder. Boş oda / masadan kalkma durumlarında yanlış alarm vermez.
+- **Fail-Safe Yeniden Bağlanma:** USB/V4L2 kamera bağlantısı anlık koparsa uygulama çökmez; 2 saniye aralıklarla otomatik olarak yeniden bağlanmayı dener.
 - **🗣️ Sesli İkaz:** *"Uyarı! Kamera görüşü engellendi."*
 
-### 4. 🗣️ Yerel Türkçe Sesli İkaz Motoru (`pyttsx3`)
-- İnternet gerektirmeyen, %100 yerel ve 150 WPM doğal konuşma hızında Türkçe sesli uyarılar.
-- Kamera akışında sıfır gecikme (asenkron threading).
-
-### 5. ⚡ %100 Ücretsiz & Yerel
-- Tüm işlemler yerel CPU/GPU üzerinde çalışır, harici bulut API'si veya ücretli servis gerektirmez.
+### 4. 🍓 Raspberry Pi 5 (64-bit Headless) & Çapraz Platform Desteği
+- **Otomatik Mod Seçimi ([config.py](config.py)):** Linux'ta varsayılan `HEADLESS_MODE = True` (X11/`cv2.imshow` kapalı), Windows'ta `HEADLESS_MODE = False` (GUI önizleme açık).
+- **Düşük CPU Tüketimi:** `640x480` çözünürlük, `18 FPS` hedef hız, MediaPipe/YOLO çerçeve atlama ve süreç önceliği optimizasyonu (`nice`).
+- **Güvenli Bildirim & Sesli İkaz:** Tüm alarmlar zaman damgalı olarak `puffguard.log` dosyasına ve terminale yazılır; Linux headless ortamda `espeak-ng` veya ses aygıtı yoksa uygulama çökmeden sessiz devam eder.
+- **Modüler Donanım Sensör Altyapısı ([sensors.py](sensors.py)):** Varsayılan olarak pasif `MockSensorManager` ile çalışır; ileride Raspberry Pi GPIO/I2C gaz, duman veya sıcaklık sensörlerinin ana kamera döngüsünü bloklamadan eklenmesine hazırdır.
 
 ---
 
 ## 🛠️ Kurulum ve Çalıştırma
 
-### 1. Repository'yi Klonlayın:
+### 1. Repository'yi Klonlayın
 ```bash
 git clone https://github.com/tarikmirzaomerli/PuffGuard.git
 cd PuffGuard
 ```
 
-### 2. Gerekli Kütüphaneleri Yükleyin:
+### 2. Bağımlılıkları Yükleyin
+
+**Windows / Masaüstü (GUI):**
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3. Uygulamayı Başlatın:
+**Raspberry Pi 5 (Raspberry Pi OS 64-bit / Headless ARM64):**
+```bash
+pip install -r requirements-pi.txt
+```
+> Raspberry Pi 5 sistem paketleri, ONNX/NCNN model export, `systemd` servisi ve `nohup` arka plan kurulumu için detaylı rehber: **[DEPLOY_PI5.md](DEPLOY_PI5.md)**
+
+### 3. Uygulamayı Başlatın
 ```bash
 python main.py
+```
+
+İsteğe bağlı CLI parametreleri:
+```bash
+python main.py --headless              # Monitörsüz (headless) modu zorlar
+python main.py --gui                   # Önizleme penceresini (GUI) zorlar
+python main.py --camera 0 --fps 18     # Kamera indeksi ve hedef FPS ayarı
+python main.py --no-tts                # Sesli ikazı devre dışı bırakır
+python main.py --enable-sensors        # Donanım sensör yöneticisini etkinleştirir
 ```
 *(Windows kullanıcıları doğrudan `run_tracker.bat` dosyasına çift tıklayarak da başlatabilir).*
 
 ---
 
-## 📁 Kayıt Konumu
+## 📁 Proje Yapısı ve Kayıt Konumları
 
-Oluşturulan 10 saniyelik video kayıtları ve güvenlik fotoğrafları otomatik olarak proje dizinindeki **`cigarettes-foto`** klasörüne kaydedilir.
+- `main.py` — CLI giriş noktası
+- `config.py` — Çapraz platform & headless yapılandırması (`pathlib.Path`)
+- `face_and_hands_tracker.py` — Ana izleme, fail-safe kamera, YOLO multiprocessing worker ve video kayıt motoru
+- `sensors.py` — Modüler sensör arayüzü (`MockSensorManager` / `RaspberryPiSensorManager`)
+- `requirements-pi.txt` & `DEPLOY_PI5.md` — Raspberry Pi 5 headless bağımlılıkları ve kurulum rehberi
+- `cigarettes-foto/` — Otomatik kaydedilen 10 saniyelik MP4 olay videoları ve güvenlik fotoğrafları
+- `puffguard.log` — Zaman damgalı sistem ve alarm logları
