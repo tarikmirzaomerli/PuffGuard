@@ -23,6 +23,7 @@ import logging
 import math
 import multiprocessing as mproc
 import queue
+import shutil
 import signal
 import sys
 import threading
@@ -40,6 +41,12 @@ import numpy as np
 from config import (
     IS_LINUX,
     IS_WINDOWS,
+    LOG_BACKUP_COUNT,
+    LOG_MAX_BYTES,
+    MAX_RECORDINGS_COUNT,
+    MAX_RECORDINGS_MB,
+    MIN_FREE_DISK_MB,
+    OUTPUT_DIR,
     PuffGuardConfig,
     resolve_model_candidates,
 )
@@ -85,7 +92,11 @@ except Exception:
 logger = logging.getLogger("puffguard")
 
 
-def configure_logging(log_file: Path) -> logging.Logger:
+def configure_logging(
+    log_file: Path,
+    max_bytes: int = LOG_MAX_BYTES,
+    backup_count: int = LOG_BACKUP_COUNT,
+) -> logging.Logger:
     """Configure console + rotating file logger writing to puffguard.log."""
     log_file.parent.mkdir(parents=True, exist_ok=True)
     root_logger = logging.getLogger("puffguard")
@@ -106,8 +117,8 @@ def configure_logging(log_file: Path) -> logging.Logger:
     try:
         file_handler = RotatingFileHandler(
             filename=str(log_file),
-            maxBytes=5 * 1024 * 1024,
-            backupCount=3,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
             encoding="utf-8",
         )
         file_handler.setFormatter(formatter)
@@ -240,6 +251,87 @@ def send_alert_notification(title: str, message: str, config: PuffGuardConfig) -
     threading.Thread(target=_notify, name="PuffGuardNotifyThread", daemon=True).start()
 
 
+_cleanup_lock = threading.Lock()
+
+
+def cleanup_old_recordings(
+    recordings_dir: Path | str | None = None,
+    max_recordings_mb: int = MAX_RECORDINGS_MB,
+    max_recordings_count: int = MAX_RECORDINGS_COUNT,
+    min_free_disk_mb: int = MIN_FREE_DISK_MB,
+) -> int:
+    """Enforce FIFO retention on `.mp4` recordings to protect SD card / disk space.
+
+    Deletes oldest `.mp4` files (by `os.path.getmtime`) while any limit is exceeded:
+    - Total folder size of `.mp4` files > `max_recordings_mb`
+    - Total `.mp4` file count > `max_recordings_count`
+    - Free disk space (`shutil.disk_usage`) < `min_free_disk_mb`
+
+    Never raises: all I/O or permission errors are caught and logged safely.
+    """
+    deleted_count = 0
+    try:
+        target_dir = Path(recordings_dir) if recordings_dir is not None else OUTPUT_DIR
+        if not target_dir.exists() or not target_dir.is_dir():
+            return 0
+
+        max_bytes = max(0, int(max_recordings_mb)) * 1024 * 1024
+        max_count = max(0, int(max_recordings_count))
+        min_free_bytes = max(0, int(min_free_disk_mb)) * 1024 * 1024
+
+        with _cleanup_lock:
+            entries: list[tuple[float, int, Path]] = []
+            for path in target_dir.iterdir():
+                if not path.is_file() or path.suffix.lower() != ".mp4":
+                    continue
+                try:
+                    mtime = os.path.getmtime(path)
+                    size = path.stat().st_size
+                    entries.append((mtime, size, path))
+                except OSError as exc:
+                    logger.warning("FIFO temizlik dosya okuma hatasi (%s): %s", path.name, exc)
+
+            if not entries:
+                return 0
+
+            # Oldest first (FIFO)
+            entries.sort(key=lambda item: item[0])
+            total_bytes = sum(size for _, size, _ in entries)
+            remaining_count = len(entries)
+
+            def _get_free_bytes() -> Optional[int]:
+                try:
+                    return shutil.disk_usage(str(target_dir)).free
+                except OSError as exc:
+                    logger.warning("FIFO temizlik disk alani okunamadi (%s): %s", target_dir, exc)
+                    return None
+
+            free_bytes = _get_free_bytes()
+
+            for _mtime, file_size, file_path in entries:
+                over_size = total_bytes > max_bytes
+                over_count = remaining_count > max_count
+                low_disk = free_bytes is not None and free_bytes < min_free_bytes
+
+                if not (over_size or over_count or low_disk):
+                    break
+
+                try:
+                    file_path.unlink()
+                    total_bytes = max(0, total_bytes - file_size)
+                    remaining_count = max(0, remaining_count - 1)
+                    deleted_count += 1
+                    logger.info("FIFO temizlik: %s silindi (alan acildi)", file_path.name)
+                    free_bytes = _get_free_bytes()
+                except OSError as exc:
+                    logger.warning("FIFO temizlik silme hatasi (%s): %s", file_path.name, exc)
+
+    except Exception as exc:
+        logger.warning("FIFO temizlik sirasinda beklenmeyen hata: %s", exc)
+
+    return deleted_count
+
+
 def save_compressed_video_async(
     compressed_frames_list: list[np.ndarray],
     video_path: Path,
@@ -247,10 +339,12 @@ def save_compressed_video_async(
     height: int,
     fps: float,
     event_name: str = "VIDEO",
+    config: Optional[PuffGuardConfig] = None,
 ) -> None:
     """Decode JPEG-compressed ring buffer frames into MP4 on a background thread."""
     def _save() -> None:
         out = None
+        saved_ok = False
         try:
             video_path.parent.mkdir(parents=True, exist_ok=True)
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -269,6 +363,7 @@ def save_compressed_video_async(
                     out.write(raw_frame)
                     written += 1
 
+            saved_ok = True
             logger.info("%s KAYDEDILDI (%d kare, %.1f FPS) -> %s", event_name, written, safe_fps, video_path)
         except Exception as exc:
             logger.error("Video kaydetme hatasi (%s): %s", video_path, exc)
@@ -276,6 +371,16 @@ def save_compressed_video_async(
             if out is not None:
                 out.release()
             compressed_frames_list.clear()
+            if saved_ok:
+                if config is not None:
+                    cleanup_old_recordings(
+                        recordings_dir=config.output_dir,
+                        max_recordings_mb=config.max_recordings_mb,
+                        max_recordings_count=config.max_recordings_count,
+                        min_free_disk_mb=config.min_free_disk_mb,
+                    )
+                else:
+                    cleanup_old_recordings(recordings_dir=video_path.parent)
             gc.collect()
 
     threading.Thread(target=_save, name="PuffGuardVideoWriter", daemon=True).start()
@@ -968,10 +1073,20 @@ def update_cigarette_detection_state(
 def main(config: Optional[PuffGuardConfig] = None) -> None:
     """Run the PuffGuard monitoring loop."""
     cfg = config or PuffGuardConfig()
-    configure_logging(cfg.log_file)
+    configure_logging(
+        cfg.log_file,
+        max_bytes=cfg.log_max_bytes,
+        backup_count=cfg.log_backup_count,
+    )
     apply_runtime_limits(cfg)
 
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_old_recordings(
+        recordings_dir=cfg.output_dir,
+        max_recordings_mb=cfg.max_recordings_mb,
+        max_recordings_count=cfg.max_recordings_count,
+        min_free_disk_mb=cfg.min_free_disk_mb,
+    )
     logger.info(
         "PuffGuard baslatiliyor | platform=%s | headless=%s | cozunurluk=%dx%d @ %d FPS | kayit=%s",
         sys.platform,
@@ -1201,6 +1316,7 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                         height=h,
                         fps=save_fps,
                         event_name="10s SIGARA VIDEOSU",
+                        config=cfg,
                     )
                     last_saved_video_name = video_name
 
@@ -1339,6 +1455,7 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                         height=h,
                         fps=save_fps,
                         event_name="1 DAKIKALIK UYKU VIDEOSU",
+                        config=cfg,
                     )
                     last_saved_video_name = sleep_video_name
 

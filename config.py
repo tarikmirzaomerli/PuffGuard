@@ -39,6 +39,15 @@ def _default_headless_mode() -> bool:
 # Default runtime mode: Linux -> True (headless), Windows -> False (GUI)
 HEADLESS_MODE: bool = _parse_bool_env("PUFFGUARD_HEADLESS", _default_headless_mode())
 
+# SD card / disk protection (FIFO recording rotation)
+MAX_RECORDINGS_MB: int = int(os.environ.get("PUFFGUARD_MAX_RECORDINGS_MB", "1024"))
+MAX_RECORDINGS_COUNT: int = int(os.environ.get("PUFFGUARD_MAX_RECORDINGS_COUNT", "250"))
+MIN_FREE_DISK_MB: int = int(os.environ.get("PUFFGUARD_MIN_FREE_DISK_MB", "1500"))
+
+# Log rotation settings (puffguard.log)
+LOG_MAX_BYTES: int = 5 * 1024 * 1024  # 5 MB per log file
+LOG_BACKUP_COUNT: int = 3
+
 
 @dataclass
 class PuffGuardConfig:
@@ -86,6 +95,15 @@ class PuffGuardConfig:
     ring_buffer_seconds: int = 10
     post_event_seconds: int = 5
     jpeg_quality: int = 70
+
+    # SD card protection (FIFO recording rotation)
+    max_recordings_mb: int = MAX_RECORDINGS_MB
+    max_recordings_count: int = MAX_RECORDINGS_COUNT
+    min_free_disk_mb: int = MIN_FREE_DISK_MB
+
+    # Log rotation
+    log_max_bytes: int = LOG_MAX_BYTES
+    log_backup_count: int = LOG_BACKUP_COUNT
 
     # Smoking confirmation & cooldown
     # Counts REAL consecutive positive YOLOv8 inferences (>= min_yolo_conf), never empty/stale frames
