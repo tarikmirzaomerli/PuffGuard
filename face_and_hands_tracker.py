@@ -1118,6 +1118,10 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
         ads_i2c_address=cfg.ads1115_i2c_address,
         mq_ads_channel=cfg.mq_ads_channel,
         mq_smoke_voltage_threshold=cfg.mq_smoke_voltage_threshold,
+        mq_calibration_seconds=cfg.mq_calibration_seconds,
+        mq_dynamic_delta_volt=cfg.mq_dynamic_delta_volt,
+        mq_min_threshold_volt=cfg.mq_min_threshold_volt,
+        mq_max_threshold_volt=cfg.mq_max_threshold_volt,
         dht22_gpio_pin=cfg.dht22_gpio_pin,
     )
     sensor_manager.start()

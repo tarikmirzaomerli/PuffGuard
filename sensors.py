@@ -19,6 +19,10 @@ from config import (
     DHT22_GPIO_PIN,
     ENABLE_HARDWARE_SENSORS,
     MQ_ADS_CHANNEL,
+    MQ_CALIBRATION_SECONDS,
+    MQ_DYNAMIC_DELTA_VOLT,
+    MQ_MAX_THRESHOLD_VOLT,
+    MQ_MIN_THRESHOLD_VOLT,
     MQ_SMOKE_VOLTAGE_THRESHOLD,
     SENSOR_POLL_INTERVAL_SEC,
 )
@@ -33,6 +37,7 @@ class SensorReading:
     timestamp: float = field(default_factory=time.time)
     gas_ppm: float = 0.0
     gas_voltage: Optional[float] = None
+    smoke_threshold_voltage: Optional[float] = None
     smoke_detected: bool = False
     temperature_c: Optional[float] = None
     humidity_pct: Optional[float] = None
@@ -44,8 +49,9 @@ class SensorReading:
         temp_str = f"{self.temperature_c:.1f}C" if self.temperature_c is not None else "N/A"
         hum_str = f"{self.humidity_pct:.1f}%" if self.humidity_pct is not None else "N/A"
         volt_str = f" ({self.gas_voltage:.2f}V)" if self.gas_voltage is not None else ""
+        thr_str = f" thr={self.smoke_threshold_voltage:.2f}V" if self.smoke_threshold_voltage is not None else ""
         return (
-            f"src={self.source} gas={self.gas_ppm:.1f}ppm{volt_str} "
+            f"src={self.source} gas={self.gas_ppm:.1f}ppm{volt_str}{thr_str} "
             f"smoke={self.smoke_detected} temp={temp_str} hum={hum_str}"
         )
 
@@ -180,6 +186,10 @@ class RaspberryPiSensorManager(BaseSensorManager):
         ads_i2c_address: int = ADS1115_I2C_ADDRESS,
         mq_ads_channel: int = MQ_ADS_CHANNEL,
         mq_smoke_voltage_threshold: float = MQ_SMOKE_VOLTAGE_THRESHOLD,
+        mq_calibration_seconds: float = MQ_CALIBRATION_SECONDS,
+        mq_dynamic_delta_volt: float = MQ_DYNAMIC_DELTA_VOLT,
+        mq_min_threshold_volt: float = MQ_MIN_THRESHOLD_VOLT,
+        mq_max_threshold_volt: float = MQ_MAX_THRESHOLD_VOLT,
         dht22_gpio_pin: int = DHT22_GPIO_PIN,
         log_interval_sec: float = 30.0,
     ) -> None:
@@ -187,6 +197,10 @@ class RaspberryPiSensorManager(BaseSensorManager):
         self.ads_i2c_address = ads_i2c_address
         self.mq_ads_channel = mq_ads_channel
         self.mq_smoke_voltage_threshold = float(mq_smoke_voltage_threshold)
+        self.mq_calibration_seconds = max(0.0, float(mq_calibration_seconds))
+        self.mq_dynamic_delta_volt = float(mq_dynamic_delta_volt)
+        self.mq_min_threshold_volt = float(mq_min_threshold_volt)
+        self.mq_max_threshold_volt = float(mq_max_threshold_volt)
         self.dht22_gpio_pin = int(dht22_gpio_pin)
         self.log_interval_sec = max(2.0, float(log_interval_sec))
 
@@ -195,6 +209,13 @@ class RaspberryPiSensorManager(BaseSensorManager):
         self._mq_channel: Optional[Any] = None
         self._dht_device: Optional[Any] = None
         self._hw_initialized: bool = False
+
+        # Hybrid dynamic MQ baseline calibration state
+        self._calibration_start_time: Optional[float] = None
+        self._calibration_samples: list[float] = []
+        self._baseline_voltage: Optional[float] = None
+        self._current_threshold: float = self.mq_smoke_voltage_threshold
+        self._is_calibrated: bool = False
 
         # Last valid values preserved across transient read failures (e.g. DHT22 RuntimeError)
         self._last_gas_voltage: Optional[float] = None
@@ -209,6 +230,7 @@ class RaspberryPiSensorManager(BaseSensorManager):
         self._last_logged_temp: Optional[float] = None
         self._last_logged_hum: Optional[float] = None
         self._last_logged_volt: Optional[float] = None
+        self._last_logged_threshold: Optional[float] = None
         self._last_logged_smoke: Optional[bool] = None
 
     @property
@@ -324,29 +346,75 @@ class RaspberryPiSensorManager(BaseSensorManager):
             reading.gas_voltage is not None
             and (self._last_logged_volt is None or abs(reading.gas_voltage - self._last_logged_volt) >= 0.15)
         )
+        threshold_changed = (
+            reading.smoke_threshold_voltage is not None
+            and (
+                self._last_logged_threshold is None
+                or abs(reading.smoke_threshold_voltage - self._last_logged_threshold) >= 0.01
+            )
+        )
         periodic_due = (now - self._last_log_time) >= self.log_interval_sec
 
-        if not (first_log or smoke_changed or temp_changed or hum_changed or volt_changed or periodic_due):
+        if not (
+            first_log
+            or smoke_changed
+            or temp_changed
+            or hum_changed
+            or volt_changed
+            or threshold_changed
+            or periodic_due
+        ):
             return
 
         temp_str = f"{reading.temperature_c:.1f}C" if reading.temperature_c is not None else "N/A"
         hum_str = f"%{reading.humidity_pct:.1f}" if reading.humidity_pct is not None else "N/A"
         volt_str = f"{reading.gas_voltage:.2f}V" if reading.gas_voltage is not None else "N/A"
+        thr_val = (
+            reading.smoke_threshold_voltage
+            if reading.smoke_threshold_voltage is not None
+            else self._current_threshold
+        )
         smoke_str = "TESPIT EDILDI" if reading.smoke_detected else "YOK"
 
         log_msg = (
-            "Sensor verisi | Sicaklik: %s | Nem: %s | MQ Voltaj: %s | Gaz: %.1f ppm | Duman: %s"
+            "Sensor verisi | Sicaklik: %s | Nem: %s | MQ Voltaj: %s | Esik: %.2fV | Gaz: %.1f ppm | Duman: %s"
         )
         if reading.smoke_detected and (smoke_changed or first_log):
-            logger.warning(log_msg, temp_str, hum_str, volt_str, reading.gas_ppm, smoke_str)
+            logger.warning(log_msg, temp_str, hum_str, volt_str, thr_val, reading.gas_ppm, smoke_str)
         else:
-            logger.info(log_msg, temp_str, hum_str, volt_str, reading.gas_ppm, smoke_str)
+            logger.info(log_msg, temp_str, hum_str, volt_str, thr_val, reading.gas_ppm, smoke_str)
 
         self._last_log_time = now
         self._last_logged_temp = reading.temperature_c
         self._last_logged_hum = reading.humidity_pct
         self._last_logged_volt = reading.gas_voltage
+        self._last_logged_threshold = thr_val
         self._last_logged_smoke = reading.smoke_detected
+
+    def _update_mq_calibration(self, voltage: float, now_monotonic: float) -> float:
+        """Collect initial clean-air samples and lock clamped dynamic threshold once."""
+        if not self._is_calibrated:
+            if self._calibration_start_time is None:
+                self._calibration_start_time = now_monotonic
+            self._calibration_samples.append(voltage)
+
+            if (now_monotonic - self._calibration_start_time) >= self.mq_calibration_seconds:
+                baseline_voltage = sum(self._calibration_samples) / len(self._calibration_samples)
+                dynamic_threshold = min(
+                    max(baseline_voltage + self.mq_dynamic_delta_volt, self.mq_min_threshold_volt),
+                    self.mq_max_threshold_volt,
+                )
+                self._baseline_voltage = baseline_voltage
+                self._current_threshold = dynamic_threshold
+                self._is_calibrated = True
+                self._calibration_samples.clear()
+                logger.info(
+                    "MQ kalibrasyonu tamamlandi | Baz: %.2fV | Dinamik Esik: %.2fV",
+                    baseline_voltage,
+                    dynamic_threshold,
+                )
+
+        return self._current_threshold
 
     def _read_once(self) -> SensorReading:
         """Read ADS1115 (MQ) and DHT22 independently without ever crashing on transient errors."""
@@ -356,12 +424,13 @@ class RaspberryPiSensorManager(BaseSensorManager):
         ads_ok = False
         dht_ok = False
 
-        # 1. ADS1115 A0 -> MQ-2 / MQ-135 voltage & scaled ppm
+        # 1. ADS1115 A0 -> MQ-2 / MQ-135 voltage, dynamic calibration & scaled ppm
         if self._mq_channel is not None:
             try:
                 voltage = float(self._mq_channel.voltage)
+                current_threshold = self._update_mq_calibration(voltage, time.monotonic())
                 gas_ppm = round(voltage * 300.0, 1)
-                smoke_detected = voltage >= self.mq_smoke_voltage_threshold
+                smoke_detected = voltage >= current_threshold
                 self._last_gas_voltage = round(voltage, 3)
                 self._last_gas_ppm = gas_ppm
                 self._last_smoke_detected = smoke_detected
@@ -394,6 +463,7 @@ class RaspberryPiSensorManager(BaseSensorManager):
                 timestamp=time.time(),
                 gas_ppm=self._last_gas_ppm,
                 gas_voltage=self._last_gas_voltage,
+                smoke_threshold_voltage=self._current_threshold,
                 smoke_detected=self._last_smoke_detected,
                 temperature_c=self._last_temperature_c,
                 humidity_pct=self._last_humidity_pct,
@@ -409,6 +479,7 @@ class RaspberryPiSensorManager(BaseSensorManager):
             timestamp=time.time(),
             gas_ppm=0.0,
             gas_voltage=None,
+            smoke_threshold_voltage=self._current_threshold,
             smoke_detected=False,
             temperature_c=None,
             humidity_pct=None,
@@ -424,6 +495,10 @@ def create_sensor_manager(
     ads_i2c_address: int = ADS1115_I2C_ADDRESS,
     mq_ads_channel: int = MQ_ADS_CHANNEL,
     mq_smoke_voltage_threshold: float = MQ_SMOKE_VOLTAGE_THRESHOLD,
+    mq_calibration_seconds: float = MQ_CALIBRATION_SECONDS,
+    mq_dynamic_delta_volt: float = MQ_DYNAMIC_DELTA_VOLT,
+    mq_min_threshold_volt: float = MQ_MIN_THRESHOLD_VOLT,
+    mq_max_threshold_volt: float = MQ_MAX_THRESHOLD_VOLT,
     dht22_gpio_pin: int = DHT22_GPIO_PIN,
 ) -> BaseSensorManager:
     """Factory returning either the Raspberry Pi hardware manager or passive MockSensorManager."""
@@ -433,6 +508,10 @@ def create_sensor_manager(
             ads_i2c_address=ads_i2c_address,
             mq_ads_channel=mq_ads_channel,
             mq_smoke_voltage_threshold=mq_smoke_voltage_threshold,
+            mq_calibration_seconds=mq_calibration_seconds,
+            mq_dynamic_delta_volt=mq_dynamic_delta_volt,
+            mq_min_threshold_volt=mq_min_threshold_volt,
+            mq_max_threshold_volt=mq_max_threshold_volt,
             dht22_gpio_pin=dht22_gpio_pin,
         )
     return MockSensorManager(poll_interval_sec=poll_interval_sec)

@@ -53,7 +53,11 @@ ENABLE_HARDWARE_SENSORS: bool = _parse_bool_env("PUFFGUARD_ENABLE_SENSORS", True
 SENSOR_POLL_INTERVAL_SEC: float = float(os.environ.get("PUFFGUARD_SENSOR_POLL_SEC", "2.0"))
 ADS1115_I2C_ADDRESS: int = int(os.environ.get("PUFFGUARD_ADS1115_ADDR", "0x48"), 0)
 MQ_ADS_CHANNEL: int = int(os.environ.get("PUFFGUARD_MQ_ADS_CHANNEL", "0"))
-MQ_SMOKE_VOLTAGE_THRESHOLD: float = float(os.environ.get("PUFFGUARD_MQ_VOLTAGE_THRESHOLD", "1.8"))
+MQ_CALIBRATION_SECONDS: float = float(os.environ.get("PUFFGUARD_MQ_CALIBRATION_SEC", "15.0"))
+MQ_DYNAMIC_DELTA_VOLT: float = float(os.environ.get("PUFFGUARD_MQ_DYNAMIC_DELTA_VOLT", "0.35"))
+MQ_MIN_THRESHOLD_VOLT: float = float(os.environ.get("PUFFGUARD_MQ_MIN_THRESHOLD_VOLT", "0.85"))
+MQ_MAX_THRESHOLD_VOLT: float = float(os.environ.get("PUFFGUARD_MQ_MAX_THRESHOLD_VOLT", "1.15"))
+MQ_SMOKE_VOLTAGE_THRESHOLD: float = float(os.environ.get("PUFFGUARD_MQ_VOLTAGE_THRESHOLD", "0.95"))
 DHT22_GPIO_PIN: int = int(os.environ.get("PUFFGUARD_DHT22_GPIO_PIN", "4"))
 
 
@@ -141,6 +145,10 @@ class PuffGuardConfig:
     sensor_poll_interval_sec: float = SENSOR_POLL_INTERVAL_SEC
     ads1115_i2c_address: int = ADS1115_I2C_ADDRESS
     mq_ads_channel: int = MQ_ADS_CHANNEL
+    mq_calibration_seconds: float = MQ_CALIBRATION_SECONDS
+    mq_dynamic_delta_volt: float = MQ_DYNAMIC_DELTA_VOLT
+    mq_min_threshold_volt: float = MQ_MIN_THRESHOLD_VOLT
+    mq_max_threshold_volt: float = MQ_MAX_THRESHOLD_VOLT
     mq_smoke_voltage_threshold: float = MQ_SMOKE_VOLTAGE_THRESHOLD
     dht22_gpio_pin: int = DHT22_GPIO_PIN
 
