@@ -1,41 +1,65 @@
 # PuffGuard — Raspberry Pi 5 (64-bit Headless) Kurulum ve Dağıtım Rehberi
 
-Bu rehber, **PuffGuard** uygulamasını monitörsüz (**headless**) çalışan **Raspberry Pi 5** (Raspberry Pi OS 64-bit / Debian Bookworm ARM64, Python 3.11+) üzerinde düşük CPU kullanımı ve kesintisiz arka plan çalışması için kurma adımlarını özetler.
+Bu rehber, **PuffGuard** uçtan uca edge servisini (NCNN YOLOv8 + MediaPipe + ADS1115/MQ/DHT22 sensör akışı + RGB LED / PWM buzzer + MQTT istemcisi) monitörsüz (**headless**) **Raspberry Pi 5** (Raspberry Pi OS 64-bit / Debian Bookworm ARM64, Python 3.11+) üzerinde kurma ve `systemd` ile yönetme adımlarını özetler.
 
 ---
 
-## 1. Sistem Paketlerini Kurun
+## 1. Sistem Paketlerini Kurun ve I2C'yi Etkinleştirin
 
 ```bash
 sudo apt update && sudo apt upgrade -y
 sudo apt install -y \
-  python3-venv python3-dev git \
-  python3-picamera2 v4l-utils ffmpeg libopenblas-dev \
+  python3-venv python3-dev git i2c-tools \
+  python3-picamera2 python3-gpiozero python3-lgpio \
+  v4l-utils ffmpeg libopenblas-dev \
   espeak-ng alsa-utils
 ```
 
-> **Not:** `espeak-ng` kurulu değilse veya ses çıkış aygıtı yoksa PuffGuard çökmez; sessizce log düşerek çalışmaya devam eder.
+I2C arayüzünü etkinleştirip `ADS1115` (`0x48`) adresini doğrulayın:
+
+```bash
+sudo raspi-config nonint do_i2c 0
+i2cdetect -y 1
+```
+
+> **Not:** `espeak-ng` veya ses çıkış aygıtı yoksa uygulama çökmez; yalnızca log düşerek sessiz çalışmaya devam eder.
 
 ---
 
-## 2. Kamera Erişimini Doğrulayın (V4L2)
+## 2. Doğrulanmış Donanım Pin Haritası (BCM GPIO)
 
-Kullanıcınızı `video` grubuna ekleyin (değişiklikten sonra yeniden oturum açın):
+| Bileşen | Fiziksel Pin / BCM GPIO | Sürüş / Arayüz | Görev |
+| :--- | :--- | :--- | :--- |
+| **RGB LED — Kırmızı (R)** | Fiziksel Pin 23 / `GPIO 11` | Dijital (`OutputDevice`) | İhlal / duman alarmı |
+| **RGB LED — Yeşil (G)** | Fiziksel Pin 26 / `GPIO 7` | Dijital (`OutputDevice`) | Normal izleme |
+| **RGB LED — Mavi (B)** | Fiziksel Pin 24 / `GPIO 8` | Dijital (`OutputDevice`) | MQ sensör kalibrasyonu |
+| **Pasif Buzzer (OUT)** | Fiziksel Pin 22 / `GPIO 25` | PWM (`PWMOutputDevice`, `2500 Hz`, `%50` duty) | Açılış bipi (`startup_beep`) ve sesli alarm |
+| **ADS1115 ADC (MQ)** | Pin 3 (`GPIO 2` SDA) / Pin 5 (`GPIO 3` SCL) | I2C1 (`0x48`), Kanal `A0` (`MQ_ADS_CHANNEL=0`) | MQ-2 / MQ-135 voltaj ve dinamik duman algılama |
+| **DHT22 (Opsiyonel)** | Fiziksel Pin 7 / `GPIO 4` | Dijital (`use_pulseio=False`) | Sıcaklık ve bağıl nem |
+
+> **Donanım Notu:** `GPIO 7`, `GPIO 8` ve `GPIO 11` pinleri Raspberry Pi üzerinde aynı zamanda `SPI0` hattına denk gelir. Mevcut I2C kurulumunda sorunsuz çalışır; ileride SPI modülü eklenecekse pinler `PUFFGUARD_RGB_RED_PIN`, `PUFFGUARD_RGB_GREEN_PIN`, `PUFFGUARD_RGB_BLUE_PIN` ve `PUFFGUARD_BUZZER_PIN` ortam değişkenleriyle yeniden eşlenebilir.
+
+---
+
+## 3. Kamera ve GPIO İzinlerini Doğrulayın
+
+Kullanıcınızı `video`, `i2c` ve `gpio` gruplarına ekleyin (değişiklikten sonra yeniden oturum açın):
 
 ```bash
-sudo usermod -aG video $USER
+sudo usermod -aG video,i2c,gpio $USER
 v4l2-ctl --list-devices
 ```
 
-USB kamera genellikle `/dev/video0` (`--camera 0`) olarak görünür. Farklı bir indeksteyse `PUFFGUARD_CAMERA_INDEX` ortam değişkeni veya `--camera <index>` parametresi ile belirtebilirsiniz.
+CSI kamera (ör. OV5647) takılıysa `Picamera2` otomatik seçilir; USB kamera kullanılıyorsa `/dev/video0` (`--camera 0`) üzerinden V4L2 ile açılır.
 
 ---
 
-## 3. Projeyi Klonlayın ve Sanal Ortamı Kurun
+## 4. Projeyi Klonlayın, `.env` ve Sanal Ortamı Kurun
 
 ```bash
 git clone https://github.com/tarikmirzaomerli/PuffGuard.git
 cd PuffGuard
+cp .env.example .env
 
 python3 -m venv --system-site-packages .venv
 source .venv/bin/activate
@@ -43,60 +67,54 @@ pip install --upgrade pip
 pip install -r requirements-pi.txt
 ```
 
+`--system-site-packages` bayrağı, sistem üzerinden kurulan `python3-picamera2`, `python3-gpiozero` ve `python3-lgpio` paketlerine sanal ortam içinden erişim sağlar.
+
 ---
 
-## 4. YOLOv8 Modelini Yerleştirin (Önerilen: NCNN veya ONNX)
+## 5. YOLOv8 Modelini Hazırlayın (Önerilen: NCNN veya ONNX)
 
-Model dosyası `.gitignore` içinde olduğu için `best.pt` (veya `best.onnx`) dosyasını proje kök klasörüne (`~/PuffGuard/`) kopyalayın.
-
-PuffGuard modelleri otomatik olarak şu öncelik sırasıyla yükler ve biri eksik/uyumsuzsa sonraki formata düşer:
-1. `best_ncnn_model/` (ARM64 CPU için en hızlı seçenek)
+Model ağırlıkları `.gitignore` içinde olduğu için `best.pt` dosyasını proje kök klasörüne (`~/PuffGuard/`) kopyalayın. PuffGuard modelleri otomatik olarak şu öncelik sırasıyla yükler:
+1. `best_ncnn_model/` (ARM64 CPU için en düşük gecikme)
 2. `best.onnx` (ONNX Runtime)
 3. `best.pt` (PyTorch fallback)
 
-Raspberry Pi 5 üzerinde `best.pt` dosyasından hızlı **ONNX** veya **NCNN** export almak için:
-
 ```bash
 source .venv/bin/activate
-# ONNX (imgsz=320)
-python -c "from ultralytics import YOLO; YOLO('best.pt').export(format='onnx', imgsz=320)"
-
-# Opsiyonel NCNN (ARM64 için maksimum performans — önce 'pip install ncnn')
+# NCNN export (ARM64 için önerilen — önce 'pip install ncnn')
 python -c "from ultralytics import YOLO; YOLO('best.pt').export(format='ncnn', imgsz=320)"
+
+# Alternatif ONNX export
+python -c "from ultralytics import YOLO; YOLO('best.pt').export(format='onnx', imgsz=320)"
 ```
 
 ---
 
-## 5. Hızlı Test Çalıştırması (Headless)
+## 6. Manuel Test Çalıştırması
 
-Linux ortamında `HEADLESS_MODE` otomatik olarak `True` başlar (`cv2.imshow` / X11 çağrılmaz):
+Linux ortamında `HEADLESS_MODE` varsayılan olarak `True` başlar:
 
 ```bash
 source .venv/bin/activate
-python main.py
+python main.py --headless
 ```
 
-İsteğe bağlı CLI parametreleri:
-- `python main.py --headless --camera 0 --fps 18`
-- `python main.py --no-tts` (sesli ikazı tamamen kapatır)
-- `python main.py --enable-sensors` (gelecekteki I2C/GPIO sensör yöneticisini etkinleştirir)
-
-Kayıtlar ve loglar proje klasörüne göreceli olarak yazılır:
-- **Olay videoları ve kareleri:** `cigarettes-foto/`
-- **Sistem & alarm logları:** `puffguard.log`
+Çıktılar proje kök dizinine göreceli yazılır:
+- **Kanıt videoları ve fotoğrafları:** `cigarettes-foto/` (FIFO SD kart rotasyonlu)
+- **Sistem ve olay logları:** `puffguard.log` (`RotatingFileHandler`, `5 MB × 3`)
 
 ---
 
-## 6. Arka Planda Çalıştırma
+## 7. `systemd` Servis Yönetimi (`puffguard.service`)
 
-### Seçenek A: `systemd` Servisi (Önerilen — Otomatik Başlatma & Çökme Kurtarma)
+NCNN YOLOv8, MediaPipe, ADS1115 sensör akışı, yerel GPIO geri bildirimi (RGB LED + 2500 Hz PWM buzzer) ve MQTT istemcisi aynı `puffguard.service` birimi altında çalışır.
 
-`/etc/systemd/system/puffguard.service` dosyasını oluşturun (`<KULLANICI>` ve proje yolunu kendi kullanıcınıza göre güncelleyin, örn. `pi`):
+`/etc/systemd/system/puffguard.service` dosyasını oluşturun (`User` ve `WorkingDirectory` değerlerini kendi kullanıcınıza göre güncelleyin):
 
 ```ini
 [Unit]
-Description=PuffGuard Headless AI Monitor
-After=network.target sound.target
+Description=PuffGuard Headless Edge AI Monitor
+After=network-online.target sound.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -104,6 +122,10 @@ User=pi
 WorkingDirectory=/home/pi/PuffGuard
 Environment="PUFFGUARD_HEADLESS=1"
 Environment="PYTHONUNBUFFERED=1"
+Environment="PUFFGUARD_RGB_RED_PIN=11"
+Environment="PUFFGUARD_RGB_GREEN_PIN=7"
+Environment="PUFFGUARD_RGB_BLUE_PIN=8"
+Environment="PUFFGUARD_BUZZER_PIN=25"
 ExecStart=/home/pi/PuffGuard/.venv/bin/python /home/pi/PuffGuard/main.py --headless
 Restart=always
 RestartSec=5
@@ -113,32 +135,22 @@ Nice=10
 WantedBy=multi-user.target
 ```
 
-Servisi etkinleştirip başlatın:
+Servisi ilk kez kaydetmek ve açılışta etkinleştirmek için:
 
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable puffguard.service
+```
+
+Günlük servis yönetimi ve canlı log doğrulaması:
+
+```bash
 sudo systemctl start puffguard.service
-```
-
-Durum ve canlı log takibi:
-
-```bash
+sudo systemctl stop puffguard.service
+sudo systemctl restart puffguard.service
 sudo systemctl status puffguard.service
+sudo systemctl disable puffguard.service
+
+# Canlı servis akışını doğrulama
 journalctl -u puffguard.service -f
-tail -f ~/PuffGuard/puffguard.log
-```
-
-### Seçenek B: `nohup` ile Hızlı Arka Plan Çalıştırma
-
-```bash
-cd ~/PuffGuard
-nohup .venv/bin/python main.py --headless >/dev/null 2>&1 &
-tail -f puffguard.log
-```
-
-Durdurmak için:
-
-```bash
-pkill -SIGTERM -f "main.py"
 ```
