@@ -1,10 +1,8 @@
 """Modular sensor interface for PuffGuard.
 
-Provides a non-blocking sensor abstraction so future Raspberry Pi GPIO/I2C
-gas, smoke, or temperature sensors (e.g., MQ-2, SGP30, BME280) can be attached
-without blocking the main camera pipeline.
-
-By default, MockSensorManager is used and returns safe dummy telemetry.
+Provides a non-blocking sensor abstraction for Raspberry Pi 5 hardware sensors
+(ADS1115 I2C ADC + MQ-2/MQ-135 analog gas/smoke sensor + GPIO 4 DHT22) while
+remaining safely importable and crash-proof on non-Pi / Windows systems.
 """
 
 from __future__ import annotations
@@ -14,7 +12,16 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
+
+from config import (
+    ADS1115_I2C_ADDRESS,
+    DHT22_GPIO_PIN,
+    ENABLE_HARDWARE_SENSORS,
+    MQ_ADS_CHANNEL,
+    MQ_SMOKE_VOLTAGE_THRESHOLD,
+    SENSOR_POLL_INTERVAL_SEC,
+)
 
 logger = logging.getLogger("puffguard.sensors")
 
@@ -25,6 +32,7 @@ class SensorReading:
 
     timestamp: float = field(default_factory=time.time)
     gas_ppm: float = 0.0
+    gas_voltage: Optional[float] = None
     smoke_detected: bool = False
     temperature_c: Optional[float] = None
     humidity_pct: Optional[float] = None
@@ -34,9 +42,10 @@ class SensorReading:
 
     def summary(self) -> str:
         temp_str = f"{self.temperature_c:.1f}C" if self.temperature_c is not None else "N/A"
-        hum_str = f"{self.humidity_pct:.0f}%" if self.humidity_pct is not None else "N/A"
+        hum_str = f"{self.humidity_pct:.1f}%" if self.humidity_pct is not None else "N/A"
+        volt_str = f" ({self.gas_voltage:.2f}V)" if self.gas_voltage is not None else ""
         return (
-            f"src={self.source} gas={self.gas_ppm:.1f}ppm "
+            f"src={self.source} gas={self.gas_ppm:.1f}ppm{volt_str} "
             f"smoke={self.smoke_detected} temp={temp_str} hum={hum_str}"
         )
 
@@ -44,8 +53,8 @@ class SensorReading:
 class BaseSensorManager(ABC):
     """Abstract base class for background-polled sensor managers."""
 
-    def __init__(self, poll_interval_sec: float = 2.0) -> None:
-        self.poll_interval_sec = max(0.2, float(poll_interval_sec))
+    def __init__(self, poll_interval_sec: float = SENSOR_POLL_INTERVAL_SEC) -> None:
+        self.poll_interval_sec = max(0.5, float(poll_interval_sec))
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -107,13 +116,14 @@ class BaseSensorManager(ABC):
 
 
 class MockSensorManager(BaseSensorManager):
-    """Default passive sensor manager returning safe dummy data with zero hardware dependencies."""
+    """Passive sensor manager returning safe dummy data with zero hardware dependencies."""
 
     def __init__(self, poll_interval_sec: float = 5.0) -> None:
         super().__init__(poll_interval_sec=poll_interval_sec)
         self._latest = SensorReading(
             timestamp=time.time(),
             gas_ppm=0.0,
+            gas_voltage=None,
             smoke_detected=False,
             temperature_c=None,
             humidity_pct=None,
@@ -127,7 +137,6 @@ class MockSensorManager(BaseSensorManager):
         return False
 
     def start(self) -> None:
-        # Passive mock needs no active background polling thread
         logger.info("Sensor yoneticisi pasif modda baslatildi (MockSensorManager).")
 
     def stop(self) -> None:
@@ -137,6 +146,7 @@ class MockSensorManager(BaseSensorManager):
         return SensorReading(
             timestamp=time.time(),
             gas_ppm=0.0,
+            gas_voltage=None,
             smoke_detected=False,
             temperature_c=None,
             humidity_pct=None,
@@ -146,49 +156,283 @@ class MockSensorManager(BaseSensorManager):
         )
 
 
-class RaspberryPiSensorManager(BaseSensorManager):
-    """Template for future Raspberry Pi 5 GPIO/I2C gas/smoke/temperature sensors.
+def _resolve_ads_channel(ads_module: Any, channel: int) -> Any:
+    """Resolve ADS1115 channel constant across adafruit-circuitpython-ads1x15 versions."""
+    ch = max(0, min(3, int(channel)))
+    if hasattr(ads_module, f"P{ch}"):
+        return getattr(ads_module, f"P{ch}")
+    pin_enum = getattr(ads_module, "Pin", None)
+    if pin_enum is not None and hasattr(pin_enum, f"A{ch}"):
+        return getattr(pin_enum, f"A{ch}")
+    return ch
 
-    Replace `_read_once()` with actual `smbus2` / `gpiod` / `adafruit-circuitpython`
-    reads when physical sensors (e.g., MQ-2 via ADC, SGP30, BME280) are connected.
+
+class RaspberryPiSensorManager(BaseSensorManager):
+    """Real Raspberry Pi 5 hardware sensor manager (ADS1115 + MQ-2/MQ-135 + GPIO 4 DHT22).
+
+    Each sensor is initialized and polled in isolated try/except blocks so transient
+    DHT22 checksum/timeout RuntimeErrors or missing hardware never crash the monitor.
     """
 
-    def __init__(self, poll_interval_sec: float = 2.0, i2c_bus: int = 1) -> None:
+    def __init__(
+        self,
+        poll_interval_sec: float = SENSOR_POLL_INTERVAL_SEC,
+        ads_i2c_address: int = ADS1115_I2C_ADDRESS,
+        mq_ads_channel: int = MQ_ADS_CHANNEL,
+        mq_smoke_voltage_threshold: float = MQ_SMOKE_VOLTAGE_THRESHOLD,
+        dht22_gpio_pin: int = DHT22_GPIO_PIN,
+        log_interval_sec: float = 30.0,
+    ) -> None:
         super().__init__(poll_interval_sec=poll_interval_sec)
-        self.i2c_bus = i2c_bus
+        self.ads_i2c_address = ads_i2c_address
+        self.mq_ads_channel = mq_ads_channel
+        self.mq_smoke_voltage_threshold = float(mq_smoke_voltage_threshold)
+        self.dht22_gpio_pin = int(dht22_gpio_pin)
+        self.log_interval_sec = max(2.0, float(log_interval_sec))
+
+        self._i2c: Optional[Any] = None
+        self._ads: Optional[Any] = None
+        self._mq_channel: Optional[Any] = None
+        self._dht_device: Optional[Any] = None
+        self._hw_initialized: bool = False
+
+        # Last valid values preserved across transient read failures (e.g. DHT22 RuntimeError)
+        self._last_gas_voltage: Optional[float] = None
+        self._last_gas_ppm: float = 0.0
+        self._last_smoke_detected: bool = False
+        self._last_temperature_c: Optional[float] = None
+        self._last_humidity_pct: Optional[float] = None
+        self._has_real_reading: bool = False
+
+        # Logging throttle / change tracking
+        self._last_log_time: float = 0.0
+        self._last_logged_temp: Optional[float] = None
+        self._last_logged_hum: Optional[float] = None
+        self._last_logged_volt: Optional[float] = None
+        self._last_logged_smoke: Optional[bool] = None
 
     @property
     def is_enabled(self) -> bool:
         return True
 
+    def _init_hardware(self) -> None:
+        """Initialize ADS1115 (I2C) and DHT22 (GPIO 4) independently and safely."""
+        if self._hw_initialized:
+            return
+        self._hw_initialized = True
+
+        board_mod: Optional[Any] = None
+        try:
+            import board as _board
+
+            board_mod = _board
+        except Exception as exc:
+            logger.warning(
+                "Raspberry Pi board modulu yuklenemedi (Windows/desteklenmeyen platform olabilir); "
+                "donanim sensorleri pasif calisacak: %s",
+                exc,
+            )
+            return
+
+        # 1. ADS1115 I2C ADC + MQ-2/MQ-135 analog channel
+        try:
+            import busio
+            import adafruit_ads1x15.ads1115 as ADS
+            from adafruit_ads1x15.analog_in import AnalogIn
+
+            self._i2c = busio.I2C(board_mod.SCL, board_mod.SDA)
+            self._ads = ADS.ADS1115(self._i2c, address=self.ads_i2c_address)
+            ads_pin = _resolve_ads_channel(ADS, self.mq_ads_channel)
+            self._mq_channel = AnalogIn(self._ads, ads_pin)
+            logger.info(
+                "ADS1115 hazir (adres=0x%02X, kanal=A%d, duman_esigi=%.2fV).",
+                self.ads_i2c_address,
+                self.mq_ads_channel,
+                self.mq_smoke_voltage_threshold,
+            )
+        except Exception as exc:
+            logger.warning(
+                "ADS1115 (0x%02X) baslatilamadi (MQ sensoru pas gecilecek): %s",
+                self.ads_i2c_address,
+                exc,
+            )
+            self._mq_channel = None
+
+        # 2. DHT22 on BCM GPIO 4 (use_pulseio=False for Raspberry Pi 5 compatibility)
+        try:
+            import adafruit_dht
+
+            dht_pin = getattr(board_mod, f"D{self.dht22_gpio_pin}", getattr(board_mod, "D4"))
+            self._dht_device = adafruit_dht.DHT22(dht_pin, use_pulseio=False)
+            logger.info("DHT22 hazir (GPIO %d, use_pulseio=False).", self.dht22_gpio_pin)
+        except Exception as exc:
+            logger.warning(
+                "DHT22 (GPIO %d) baslatilamadi (sicaklik/nem pas gecilecek): %s",
+                self.dht22_gpio_pin,
+                exc,
+            )
+            self._dht_device = None
+
     def start(self) -> None:
         logger.info(
-            "Donanim sensor yoneticisi baslatiliyor (I2C bus=%s, aralik=%.1fs).",
-            self.i2c_bus,
+            "Donanim sensor yoneticisi baslatiliyor (ADS1115=0x%02X A%d, DHT22=GPIO%d, aralik=%.1fs).",
+            self.ads_i2c_address,
+            self.mq_ads_channel,
+            self.dht22_gpio_pin,
             self.poll_interval_sec,
         )
+        self._init_hardware()
         super().start()
 
+    def stop(self) -> None:
+        super().stop()
+        if self._dht_device is not None:
+            try:
+                self._dht_device.exit()
+            except Exception:
+                pass
+            self._dht_device = None
+        if self._i2c is not None:
+            try:
+                self._i2c.deinit()
+            except Exception:
+                pass
+            self._i2c = None
+        self._ads = None
+        self._mq_channel = None
+        self._hw_initialized = False
+
+    def _maybe_log_reading(self, reading: SensorReading) -> None:
+        """Log telemetry cleanly on meaningful changes, smoke transitions, or periodic intervals."""
+        if reading.is_mock:
+            return
+
+        now = reading.timestamp
+        smoke_changed = (
+            self._last_logged_smoke is not None and reading.smoke_detected != self._last_logged_smoke
+        )
+        first_log = self._last_log_time == 0.0
+        temp_changed = (
+            reading.temperature_c is not None
+            and (self._last_logged_temp is None or abs(reading.temperature_c - self._last_logged_temp) >= 0.5)
+        )
+        hum_changed = (
+            reading.humidity_pct is not None
+            and (self._last_logged_hum is None or abs(reading.humidity_pct - self._last_logged_hum) >= 2.0)
+        )
+        volt_changed = (
+            reading.gas_voltage is not None
+            and (self._last_logged_volt is None or abs(reading.gas_voltage - self._last_logged_volt) >= 0.15)
+        )
+        periodic_due = (now - self._last_log_time) >= self.log_interval_sec
+
+        if not (first_log or smoke_changed or temp_changed or hum_changed or volt_changed or periodic_due):
+            return
+
+        temp_str = f"{reading.temperature_c:.1f}C" if reading.temperature_c is not None else "N/A"
+        hum_str = f"%{reading.humidity_pct:.1f}" if reading.humidity_pct is not None else "N/A"
+        volt_str = f"{reading.gas_voltage:.2f}V" if reading.gas_voltage is not None else "N/A"
+        smoke_str = "TESPIT EDILDI" if reading.smoke_detected else "YOK"
+
+        log_msg = (
+            "Sensor verisi | Sicaklik: %s | Nem: %s | MQ Voltaj: %s | Gaz: %.1f ppm | Duman: %s"
+        )
+        if reading.smoke_detected and (smoke_changed or first_log):
+            logger.warning(log_msg, temp_str, hum_str, volt_str, reading.gas_ppm, smoke_str)
+        else:
+            logger.info(log_msg, temp_str, hum_str, volt_str, reading.gas_ppm, smoke_str)
+
+        self._last_log_time = now
+        self._last_logged_temp = reading.temperature_c
+        self._last_logged_hum = reading.humidity_pct
+        self._last_logged_volt = reading.gas_voltage
+        self._last_logged_smoke = reading.smoke_detected
+
     def _read_once(self) -> SensorReading:
-        # Placeholder for future I2C/GPIO sensor implementation.
-        # Kept safe so enabling hardware flag without attached hardware never crashes.
+        """Read ADS1115 (MQ) and DHT22 independently without ever crashing on transient errors."""
+        if not self._hw_initialized:
+            self._init_hardware()
+
+        ads_ok = False
+        dht_ok = False
+
+        # 1. ADS1115 A0 -> MQ-2 / MQ-135 voltage & scaled ppm
+        if self._mq_channel is not None:
+            try:
+                voltage = float(self._mq_channel.voltage)
+                gas_ppm = round(voltage * 300.0, 1)
+                smoke_detected = voltage >= self.mq_smoke_voltage_threshold
+                self._last_gas_voltage = round(voltage, 3)
+                self._last_gas_ppm = gas_ppm
+                self._last_smoke_detected = smoke_detected
+                ads_ok = True
+            except Exception as exc:
+                logger.warning("ADS1115 (MQ) okuma hatasi (onceki deger korunuyor): %s", exc)
+
+        # 2. DHT22 (GPIO 4) -> temperature & humidity (preserve previous values on RuntimeError)
+        if self._dht_device is not None:
+            try:
+                temp = self._dht_device.temperature
+                hum = self._dht_device.humidity
+                if temp is not None:
+                    self._last_temperature_c = round(float(temp), 1)
+                if hum is not None:
+                    self._last_humidity_pct = round(float(hum), 1)
+                if temp is not None or hum is not None:
+                    dht_ok = True
+            except RuntimeError as exc:
+                # Transient DHT22 checksum/timeout errors are expected; keep previous valid reading
+                logger.debug("DHT22 gecici okuma hatasi (onceki deger korunuyor): %s", exc)
+            except Exception as exc:
+                logger.warning("DHT22 beklenmeyen okuma hatasi (onceki deger korunuyor): %s", exc)
+
+        if ads_ok or dht_ok:
+            self._has_real_reading = True
+
+        if self._has_real_reading:
+            reading = SensorReading(
+                timestamp=time.time(),
+                gas_ppm=self._last_gas_ppm,
+                gas_voltage=self._last_gas_voltage,
+                smoke_detected=self._last_smoke_detected,
+                temperature_c=self._last_temperature_c,
+                humidity_pct=self._last_humidity_pct,
+                source="rpi-ads1115+dht22",
+                is_mock=False,
+                healthy=(ads_ok or dht_ok),
+            )
+            self._maybe_log_reading(reading)
+            return reading
+
+        # Neither hardware sensor initialized/read successfully yet (e.g. non-Pi dev machine)
         return SensorReading(
             timestamp=time.time(),
             gas_ppm=0.0,
+            gas_voltage=None,
             smoke_detected=False,
             temperature_c=None,
             humidity_pct=None,
-            source=f"rpi-i2c-{self.i2c_bus}-placeholder",
+            source="rpi-sensors-unavailable",
             is_mock=True,
-            healthy=True,
+            healthy=False,
         )
 
 
 def create_sensor_manager(
-    enable_hardware: bool = False,
-    poll_interval_sec: float = 2.0,
+    enable_hardware: bool = ENABLE_HARDWARE_SENSORS,
+    poll_interval_sec: float = SENSOR_POLL_INTERVAL_SEC,
+    ads_i2c_address: int = ADS1115_I2C_ADDRESS,
+    mq_ads_channel: int = MQ_ADS_CHANNEL,
+    mq_smoke_voltage_threshold: float = MQ_SMOKE_VOLTAGE_THRESHOLD,
+    dht22_gpio_pin: int = DHT22_GPIO_PIN,
 ) -> BaseSensorManager:
-    """Factory returning either the passive MockSensorManager or hardware manager."""
+    """Factory returning either the Raspberry Pi hardware manager or passive MockSensorManager."""
     if enable_hardware:
-        return RaspberryPiSensorManager(poll_interval_sec=poll_interval_sec)
+        return RaspberryPiSensorManager(
+            poll_interval_sec=poll_interval_sec,
+            ads_i2c_address=ads_i2c_address,
+            mq_ads_channel=mq_ads_channel,
+            mq_smoke_voltage_threshold=mq_smoke_voltage_threshold,
+            dht22_gpio_pin=dht22_gpio_pin,
+        )
     return MockSensorManager(poll_interval_sec=poll_interval_sec)

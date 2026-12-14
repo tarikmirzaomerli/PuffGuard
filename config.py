@@ -48,6 +48,14 @@ MIN_FREE_DISK_MB: int = int(os.environ.get("PUFFGUARD_MIN_FREE_DISK_MB", "1500")
 LOG_MAX_BYTES: int = 5 * 1024 * 1024  # 5 MB per log file
 LOG_BACKUP_COUNT: int = 3
 
+# Hardware sensors (Raspberry Pi 5: ADS1115 I2C ADC + MQ-2/MQ-135 + GPIO 4 DHT22)
+ENABLE_HARDWARE_SENSORS: bool = _parse_bool_env("PUFFGUARD_ENABLE_SENSORS", True)
+SENSOR_POLL_INTERVAL_SEC: float = float(os.environ.get("PUFFGUARD_SENSOR_POLL_SEC", "2.0"))
+ADS1115_I2C_ADDRESS: int = int(os.environ.get("PUFFGUARD_ADS1115_ADDR", "0x48"), 0)
+MQ_ADS_CHANNEL: int = int(os.environ.get("PUFFGUARD_MQ_ADS_CHANNEL", "0"))
+MQ_SMOKE_VOLTAGE_THRESHOLD: float = float(os.environ.get("PUFFGUARD_MQ_VOLTAGE_THRESHOLD", "1.8"))
+DHT22_GPIO_PIN: int = int(os.environ.get("PUFFGUARD_DHT22_GPIO_PIN", "4"))
+
 
 @dataclass
 class PuffGuardConfig:
@@ -128,9 +136,13 @@ class PuffGuardConfig:
     enable_desktop_notifications: bool = not HEADLESS_MODE
     headless_heartbeat_sec: float = 60.0       # Periodic health log interval in headless mode
 
-    # Hardware sensors (passive mock by default; ready for future GPIO/I2C integration)
-    enable_hardware_sensors: bool = _parse_bool_env("PUFFGUARD_ENABLE_SENSORS", False)
-    sensor_poll_interval_sec: float = 2.0
+    # Hardware sensors (ADS1115 I2C ADC + MQ-2/MQ-135 + GPIO 4 DHT22)
+    enable_hardware_sensors: bool = ENABLE_HARDWARE_SENSORS
+    sensor_poll_interval_sec: float = SENSOR_POLL_INTERVAL_SEC
+    ads1115_i2c_address: int = ADS1115_I2C_ADDRESS
+    mq_ads_channel: int = MQ_ADS_CHANNEL
+    mq_smoke_voltage_threshold: float = MQ_SMOKE_VOLTAGE_THRESHOLD
+    dht22_gpio_pin: int = DHT22_GPIO_PIN
 
     @property
     def ring_buffer_maxlen(self) -> int:

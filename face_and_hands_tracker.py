@@ -1110,11 +1110,15 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
         except Exception:
             pass
 
-    # Safe TTS & modular sensors
+    # Safe TTS & modular hardware sensors (ADS1115 + MQ + DHT22)
     voice = SafeVoiceNotifier(enabled=cfg.enable_tts, rate=cfg.tts_rate)
     sensor_manager = create_sensor_manager(
         enable_hardware=cfg.enable_hardware_sensors,
         poll_interval_sec=cfg.sensor_poll_interval_sec,
+        ads_i2c_address=cfg.ads1115_i2c_address,
+        mq_ads_channel=cfg.mq_ads_channel,
+        mq_smoke_voltage_threshold=cfg.mq_smoke_voltage_threshold,
+        dht22_gpio_pin=cfg.dht22_gpio_pin,
     )
     sensor_manager.start()
 

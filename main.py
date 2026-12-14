@@ -41,10 +41,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable local pyttsx3 voice alerts.",
     )
-    parser.add_argument(
+    sensor_group = parser.add_mutually_exclusive_group()
+    sensor_group.add_argument(
         "--enable-sensors",
         action="store_true",
-        help="Enable hardware sensor manager instead of passive MockSensorManager.",
+        help="Enable Raspberry Pi hardware sensors (ADS1115 + MQ + DHT22; default per config.py).",
+    )
+    sensor_group.add_argument(
+        "--disable-sensors",
+        action="store_true",
+        help="Force passive MockSensorManager instead of hardware sensors.",
     )
     return parser.parse_args()
 
@@ -69,5 +75,7 @@ if __name__ == "__main__":
         cfg.enable_tts = False
     if args.enable_sensors:
         cfg.enable_hardware_sensors = True
+    elif args.disable_sensors:
+        cfg.enable_hardware_sensors = False
 
     main(cfg)
