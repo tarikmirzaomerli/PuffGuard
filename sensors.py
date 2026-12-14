@@ -71,6 +71,15 @@ class BaseSensorManager(ABC):
     def is_enabled(self) -> bool:
         """Whether real hardware sensors are active."""
 
+    @property
+    def is_calibrated(self) -> bool:
+        """Whether initial baseline calibration has completed."""
+        return True
+
+    def recalibrate(self) -> None:
+        """Request sensor recalibration (overridden by hardware managers)."""
+        pass
+
     def start(self) -> None:
         """Start background polling thread if needed."""
         if self._thread is not None and self._thread.is_alive():
@@ -236,6 +245,26 @@ class RaspberryPiSensorManager(BaseSensorManager):
     @property
     def is_enabled(self) -> bool:
         return True
+
+    @property
+    def is_calibrated(self) -> bool:
+        with self._lock:
+            return self._is_calibrated
+
+    def recalibrate(self) -> None:
+        """Restart the initial clean-air MQ baseline calibration window safely."""
+        with self._lock:
+            self._calibration_start_time = None
+            self._calibration_samples.clear()
+            self._baseline_voltage = None
+            self._current_threshold = self.mq_smoke_voltage_threshold
+            self._is_calibrated = False
+            self._last_logged_threshold = None
+        logger.info(
+            "MQ yeniden kalibrasyon baslatildi (%.1f sn; gecici esik=%.2fV).",
+            self.mq_calibration_seconds,
+            self.mq_smoke_voltage_threshold,
+        )
 
     def _init_hardware(self) -> None:
         """Initialize ADS1115 (I2C) and DHT22 (GPIO 4) independently and safely."""

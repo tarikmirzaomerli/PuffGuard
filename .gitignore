@@ -20,12 +20,17 @@ __pycache__/
 *.task
 *_ncnn_model/
 
+# Gizli Cevre Degiskenleri (API Anahtarlari asla commit edilmez)
+.env
+.env.local
+
 # Sistem Loglari
 puffguard.log
 puffguard.log.*
 
 # Kaydedilen Kanit Videolari ve Fotograflar
 cigarettes-foto/
+dashboard/evidence/
 *.mp4
 *.avi
 *.mov

@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PuffGuard IoT — Canlı Kabin İzleme & AI Kontrol Paneli</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1f2937;
+      --border: #263245;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --green: #10b981;
+      --blue: #3b82f6;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #8b5cf6;
+      --radius: 14px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top right, #162238 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 20px;
+      line-height: 1.5;
+    }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 22px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .brand h1 {
+      font-size: 1.45rem;
+      letter-spacing: 0.3px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      font-size: 0.8rem;
+    }
+
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+
+    .badge.online { color: #a7f3d0; border-color: rgba(16,185,129,0.4); background: rgba(16,185,129,0.12); }
+    .badge.online .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .badge.offline { color: #fecaca; border-color: rgba(239,68,68,0.4); background: rgba(239,68,68,0.12); }
+    .badge.offline .dot { background: var(--red); }
+    .badge.calibrating { color: #bfdbfe; border-color: rgba(59,130,246,0.45); background: rgba(59,130,246,0.15); }
+    .badge.violation { color: #fecaca; border-color: rgba(239,68,68,0.6); background: rgba(239,68,68,0.22); }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    button {
+      cursor: pointer;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      padding: 10px 16px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      color: #fff;
+      transition: transform 0.12s ease, opacity 0.15s ease, background 0.15s ease;
+    }
+
+    button:hover { opacity: 0.92; transform: translateY(-1px); }
+    button:active { transform: translateY(0); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+
+    .btn-danger { background: linear-gradient(135deg, #dc2626, #b91c1c); }
+    .btn-blue { background: linear-gradient(135deg, #2563eb, #1d4ed8); }
+    .btn-purple { background: linear-gradient(135deg, #7c3aed, #6d28d9); }
+    .btn-emerald { background: linear-gradient(135deg, #059669, #047857); }
+
+    .sensor-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+
+    .sensor-card .label {
+      font-size: 0.82rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+    }
+
+    .sensor-card .value {
+      font-size: 2rem;
+      font-weight: 700;
+      margin: 8px 0 4px;
+    }
+
+    .sensor-card .sub {
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    .meter-track {
+      width: 100%;
+      height: 8px;
+      background: var(--surface-2);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 10px;
+    }
+
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--green), var(--amber), var(--red));
+      transition: width 0.35s ease;
+    }
+
+    .section-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .section-title h2 {
+      font-size: 1.12rem;
+      font-weight: 700;
+    }
+
+    .ai-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+    }
+
+    .ai-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      min-height: 140px;
+      white-space: pre-wrap;
+      font-size: 0.9rem;
+      color: #e5e7eb;
+    }
+
+    .ai-box-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .events-list {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .event-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--red);
+      border-radius: 12px;
+      padding: 16px;
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 860px) {
+      .event-card { grid-template-columns: 1fr; }
+    }
+
+    .event-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+
+    .event-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem;
+      color: #93c5fd;
+    }
+
+    .event-sensors {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+
+    .event-llm {
+      background: rgba(17, 24, 39, 0.7);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      font-size: 0.88rem;
+      white-space: pre-wrap;
+      color: #e5e7eb;
+    }
+
+    .video-wrap video {
+      width: 100%;
+      border-radius: 10px;
+      background: #000;
+      border: 1px solid var(--border);
+      max-height: 270px;
+    }
+
+    .video-placeholder {
+      height: 190px;
+      border-radius: 10px;
+      border: 1px dashed var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+      font-size: 0.86rem;
+      text-align: center;
+      padding: 16px;
+      background: rgba(11, 17, 32, 0.5);
+    }
+
+    .empty-state {
+      color: var(--muted);
+      text-align: center;
+      padding: 28px;
+      font-size: 0.92rem;
+    }
+
+    #toast {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      background: #1e293b;
+      border: 1px solid var(--blue);
+      color: #fff;
+      padding: 12px 18px;
+      border-radius: 10px;
+      font-size: 0.88rem;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+      z-index: 999;
+    }
+
+    #toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>🛡️ PuffGuard IoT Kontrol Paneli</h1>
+        <div class="badges">
+          <span id="deviceBadge" class="badge offline"><span class="dot"></span>Cihaz Çevrimdışı</span>
+          <span id="mqttBadge" class="badge"><span class="dot"></span>MQTT Bekleniyor</span>
+          <span id="stateBadge" class="badge">Durum: —</span>
+          <span id="urlBadge" class="badge">Dashboard URL: —</span>
+        </div>
+      </div>
+
+      <div class="controls">
+        <button class="btn-danger" onclick="sendCommand('SILENCE')">🔇 Alarmı Sustur</button>
+        <button class="btn-blue" onclick="sendCommand('RECALIBRATE')">🔄 MQ Yeniden Kalibre Et</button>
+      </div>
+    </header>
+
+    <!-- Live Sensor Cards -->
+    <section class="sensor-grid">
+      <div class="card sensor-card">
+        <div class="label">Sıcaklık (DHT22)</div>
+        <div id="tempVal" class="value">—</div>
+        <div class="sub">Kabin ortam sıcaklığı</div>
+      </div>
+
+      <div class="card sensor-card">
+        <div class="label">Bağıl Nem (DHT22)</div>
+        <div id="humVal" class="value">—</div>
+        <div class="sub">Kabin bağıl nem oranı</div>
+      </div>
+
+      <div class="card sensor-card">
+        <div class="label">MQ Voltaj / Dinamik Eşik</div>
+        <div id="mqVal" class="value">—</div>
+        <div id="mqSub" class="sub">Aktif Eşik: —</div>
+        <div class="meter-track"><div id="mqMeter" class="meter-fill"></div></div>
+      </div>
+
+      <div class="card sensor-card">
+        <div class="label">Gaz Yoğunluğu & Duman</div>
+        <div id="ppmVal" class="value">—</div>
+        <div id="smokeSub" class="sub">Duman Durumu: —</div>
+      </div>
+    </section>
+
+    <!-- AI Advisor & Executive Summary Panel -->
+    <section class="card">
+      <div class="section-title">
+        <h2>🤖 AI Ortam Danışmanı & Olay Özeti</h2>
+        <div class="controls">
+          <button id="btnAdvise" class="btn-emerald" onclick="requestAirAdvice()">🌿 Hava Kalitesi Tavsiyesi</button>
+          <button id="btnSummarize" class="btn-purple" onclick="requestHistorySummary()">📋 Geçmiş Özeti Oluştur</button>
+        </div>
+      </div>
+
+      <div class="ai-grid">
+        <div>
+          <div class="ai-box-header">
+            <span>Hava Kalitesi & Havalandırma Danışmanı</span>
+            <span id="adviceMeta">—</span>
+          </div>
+          <div id="airAdviceBox" class="ai-box">Mevcut sıcaklık, nem ve MQ gaz trendine göre analiz almak için "Hava Kalitesi Tavsiyesi" butonuna tıklayın.</div>
+        </div>
+
+        <div>
+          <div class="ai-box-header">
+            <span>Yönetici Olay Özeti</span>
+            <span id="summaryMeta">—</span>
+          </div>
+          <div id="historySummaryBox" class="ai-box">Geçmiş ihlal kayıtlarından kurumsal yönetici özeti üretmek için "Geçmiş Özeti Oluştur" butonuna tıklayın.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Violation Events & Embedded MP4 Evidence Player -->
+    <section class="card">
+      <div class="section-title">
+        <h2>🎥 İhlal Kayıtları ve Canlı Kanıt Video Oynatıcı</h2>
+        <span id="eventCountBadge" class="badge">0 Kayıt</span>
+      </div>
+      <div id="eventsList" class="events-list">
+        <div class="empty-state">Henüz bir ihlal kaydı gelmedi. Yeni ihlal algılandığında AI yorumu ve 10 saniyelik MP4 kanıt videosu burada otomatik görünecektir.</div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast"></div>
+
+  <script>
+    let lastEventsSignature = "";
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      setTimeout(() => el.classList.remove("show"), 3200);
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function formatTime(iso) {
+      if (!iso) return "—";
+      try {
+        return new Date(iso).toLocaleString("tr-TR");
+      } catch {
+        return iso;
+      }
+    }
+
+    async function sendCommand(command) {
+      try {
+        const res = await fetch("/api/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Komut başarısız");
+        showToast(`Komut gönderildi: ${command}`);
+      } catch (err) {
+        showToast(`Hata: ${err.message}`);
+      }
+    }
+
+    async function requestAirAdvice() {
+      const btn = document.getElementById("btnAdvise");
+      const box = document.getElementById("airAdviceBox");
+      btn.disabled = true;
+      box.textContent = "AI hava kalitesi analizi oluşturuluyor...";
+      try {
+        const res = await fetch("/api/llm/advise", { method: "POST" });
+        const data = await res.json();
+        box.textContent = data.advice || "Yanıt alınamadı.";
+        document.getElementById("adviceMeta").textContent =
+          (data.used_fallback ? "Yerel Özet • " : "LLM • ") + formatTime(data.timestamp);
+      } catch (err) {
+        box.textContent = `Analiz alınamadı: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function requestHistorySummary() {
+      const btn = document.getElementById("btnSummarize");
+      const box = document.getElementById("historySummaryBox");
+      btn.disabled = true;
+      box.textContent = "Geçmiş ihlal kayıtları özetleniyor...";
+      try {
+        const res = await fetch("/api/llm/summarize", { method: "POST" });
+        const data = await res.json();
+        box.textContent = data.summary || "Yanıt alınamadı.";
+        document.getElementById("summaryMeta").textContent =
+          (data.used_fallback ? "Yerel Özet • " : "LLM • ") + formatTime(data.timestamp);
+      } catch (err) {
+        box.textContent = `Özet alınamadı: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function renderEvents(events) {
+      const sig = JSON.stringify(events.map(e => [e.event_id, e.video_url, e.llm_analysis, e.video_transport]));
+      if (sig === lastEventsSignature) return;
+      lastEventsSignature = sig;
+
+      document.getElementById("eventCountBadge").textContent = `${events.length} Kayıt`;
+      const container = document.getElementById("eventsList");
+      if (!events.length) {
+        container.innerHTML = `<div class="empty-state">Henüz bir ihlal kaydı gelmedi. Yeni ihlal algılandığında AI yorumu ve 10 saniyelik MP4 kanıt videosu burada otomatik görünecektir.</div>`;
+        return;
+      }
+
+      container.innerHTML = events.map(ev => {
+        const s = ev.sensors || {};
+        const confPct = Math.round((Number(ev.confidence || 0)) * 100);
+        const transportBadge = ev.video_transport
+          ? `<span class="badge">${escapeHtml(ev.video_transport.toUpperCase())} Video</span>`
+          : "";
+        const videoBlock = ev.video_url
+          ? `<video controls preload="metadata" src="${escapeHtml(ev.video_url)}"></video>`
+          : `<div class="video-placeholder">10 saniyelik kanıt videosu hazırlanıyor veya yükleniyor...</div>`;
+
+        return `
+          <div class="event-card">
+            <div>
+              <div class="event-meta">
+                <span class="badge violation">${escapeHtml(ev.reason)}</span>
+                <span class="badge">Güven: %${confPct}</span>
+                ${transportBadge}
+                <span class="event-id">${escapeHtml(ev.event_id)}</span>
+                <span class="badge">${escapeHtml(formatTime(ev.timestamp))}</span>
+              </div>
+              <div class="event-sensors">
+                Sıcaklık: <strong>${s.temperature_c ?? "—"}°C</strong> •
+                Nem: <strong>%${s.humidity_pct ?? "—"}</strong> •
+                MQ: <strong>${s.mq_voltage != null ? Number(s.mq_voltage).toFixed(2) + "V" : "—"}</strong>
+                (Eşik: ${s.mq_threshold != null ? Number(s.mq_threshold).toFixed(2) + "V" : "—"}) •
+                Gaz: <strong>${s.gas_ppm ?? "—"} ppm</strong>
+              </div>
+              <div class="event-llm">${escapeHtml(ev.llm_analysis || "LLM analizi bekleniyor...")}</div>
+            </div>
+            <div class="video-wrap">${videoBlock}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function pollState() {
+      try {
+        const res = await fetch("/api/state");
+        const data = await res.json();
+
+        const devBadge = document.getElementById("deviceBadge");
+        devBadge.className = "badge " + (data.device_online ? "online" : "offline");
+        devBadge.innerHTML = `<span class="dot"></span>${data.device_online ? "Cihaz Çevrimiçi" : "Cihaz Çevrimdışı"}`;
+
+        const mqttBadge = document.getElementById("mqttBadge");
+        mqttBadge.className = "badge " + (data.mqtt_connected ? "online" : "offline");
+        mqttBadge.innerHTML = `<span class="dot"></span>${data.mqtt_connected ? "MQTT Bağlı" : "MQTT Bağlı Değil"}`;
+
+        document.getElementById("urlBadge").textContent = `Dashboard: ${data.dashboard_url}`;
+
+        const t = data.latest_telemetry;
+        if (t) {
+          const st = String(t.state || "normal").toLowerCase();
+          const stateBadge = document.getElementById("stateBadge");
+          stateBadge.className = "badge " + (st === "violation" ? "violation" : (st === "calibrating" ? "calibrating" : "online"));
+          stateBadge.textContent = `Durum: ${st.toUpperCase()}`;
+
+          document.getElementById("tempVal").textContent = t.temperature_c != null ? `${Number(t.temperature_c).toFixed(1)} °C` : "—";
+          document.getElementById("humVal").textContent = t.humidity_pct != null ? `%${Number(t.humidity_pct).toFixed(1)}` : "—";
+
+          const volt = t.mq_voltage != null ? Number(t.mq_voltage) : null;
+          const thr = t.mq_threshold != null ? Number(t.mq_threshold) : 0.95;
+          document.getElementById("mqVal").textContent = volt != null ? `${volt.toFixed(2)} V` : "—";
+          document.getElementById("mqSub").textContent = `Dinamik Eşik: ${thr.toFixed(2)} V`;
+
+          const pct = volt != null ? Math.min(100, Math.max(0, (volt / Math.max(thr * 1.35, 0.5)) * 100)) : 0;
+          document.getElementById("mqMeter").style.width = `${pct.toFixed(0)}%`;
+
+          document.getElementById("ppmVal").textContent = t.gas_ppm != null ? `${Number(t.gas_ppm).toFixed(1)} ppm` : "—";
+          document.getElementById("smokeSub").textContent = `Duman Durumu: ${t.smoke_detected ? "🚨 TESPİT EDİLDİ" : "✅ Temiz"}`;
+        }
+
+        if (data.latest_air_advice && document.getElementById("adviceMeta").textContent === "—") {
+          document.getElementById("airAdviceBox").textContent = data.latest_air_advice.advice;
+          document.getElementById("adviceMeta").textContent = formatTime(data.latest_air_advice.timestamp);
+        }
+
+        if (data.latest_history_summary && document.getElementById("summaryMeta").textContent === "—") {
+          document.getElementById("historySummaryBox").textContent = data.latest_history_summary.summary;
+          document.getElementById("summaryMeta").textContent = formatTime(data.latest_history_summary.timestamp);
+        }
+
+        renderEvents(data.events || []);
+      } catch (err) {
+        console.error("State poll error:", err);
+      }
+    }
+
+    pollState();
+    setInterval(pollState, 2500);
+  </script>
+</body>
+</html>

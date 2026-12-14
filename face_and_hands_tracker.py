@@ -33,7 +33,7 @@ from collections import deque
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import cv2
 import numpy as np
@@ -50,6 +50,8 @@ from config import (
     PuffGuardConfig,
     resolve_model_candidates,
 )
+from hardware_feedback import HardwareFeedbackController
+from mqtt_edge_client import MqttEdgeClient
 from sensors import create_sensor_manager
 
 try:
@@ -340,6 +342,7 @@ def save_compressed_video_async(
     fps: float,
     event_name: str = "VIDEO",
     config: Optional[PuffGuardConfig] = None,
+    on_saved: Optional[Callable[[Path], None]] = None,
 ) -> None:
     """Decode JPEG-compressed ring buffer frames into MP4 on a background thread."""
     def _save() -> None:
@@ -372,6 +375,11 @@ def save_compressed_video_async(
                 out.release()
             compressed_frames_list.clear()
             if saved_ok:
+                if on_saved is not None:
+                    try:
+                        on_saved(video_path)
+                    except Exception as exc:
+                        logger.warning("Video kayit sonrasi callback hatasi (%s): %s", video_path.name, exc)
                 if config is not None:
                     cleanup_old_recordings(
                         recordings_dir=config.output_dir,
@@ -1110,8 +1118,16 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
         except Exception:
             pass
 
-    # Safe TTS & modular hardware sensors (ADS1115 + MQ + DHT22)
+    # Safe TTS, local GPIO feedback, modular hardware sensors & MQTT edge client
     voice = SafeVoiceNotifier(enabled=cfg.enable_tts, rate=cfg.tts_rate)
+    feedback = HardwareFeedbackController(
+        enabled=cfg.enable_local_feedback,
+        buzzer_pin=cfg.buzzer_pin,
+        red_pin=cfg.rgb_red_pin,
+        green_pin=cfg.rgb_green_pin,
+        blue_pin=cfg.rgb_blue_pin,
+        play_startup_beep=True,
+    )
     sensor_manager = create_sensor_manager(
         enable_hardware=cfg.enable_hardware_sensors,
         poll_interval_sec=cfg.sensor_poll_interval_sec,
@@ -1125,6 +1141,44 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
         dht22_gpio_pin=cfg.dht22_gpio_pin,
     )
     sensor_manager.start()
+
+    if sensor_manager.is_enabled and not sensor_manager.is_calibrated:
+        feedback.set_calibrating()
+    else:
+        feedback.set_normal()
+
+    def _build_sensor_dict() -> dict[str, Any]:
+        snap = sensor_manager.get_latest()
+        return {
+            "temperature_c": snap.temperature_c,
+            "humidity_pct": snap.humidity_pct,
+            "mq_voltage": snap.gas_voltage,
+            "mq_threshold": snap.smoke_threshold_voltage,
+            "gas_ppm": snap.gas_ppm,
+            "smoke_detected": snap.smoke_detected,
+        }
+
+    def _telemetry_provider() -> dict[str, Any]:
+        payload = _build_sensor_dict()
+        payload["state"] = feedback.current_state
+        return payload
+
+    def _handle_remote_recalibrate() -> None:
+        sensor_manager.recalibrate()
+        if sensor_manager.is_enabled:
+            feedback.set_calibrating()
+
+    mqtt_client = MqttEdgeClient(
+        enabled=cfg.enable_mqtt,
+        broker_host=cfg.mqtt_broker_host,
+        broker_port=cfg.mqtt_broker_port,
+        topic_prefix=cfg.mqtt_topic_prefix,
+        telemetry_interval_sec=cfg.mqtt_telemetry_interval_sec,
+        telemetry_provider=_telemetry_provider,
+        on_silence=feedback.silence_alarm,
+        on_recalibrate=_handle_remote_recalibrate,
+    )
+    mqtt_client.start()
 
     # Resolve YOLOv8 model candidates (NCNN -> ONNX -> PT fallback)
     model_candidates = resolve_model_candidates(cfg.project_dir, cfg.model_candidates)
@@ -1168,6 +1222,9 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
     recording_post_event = False
     post_event_counter = 0
     event_timestamp_str = ""
+    current_cig_event_id = ""
+    last_mq_smoke_alert_time = 0.0
+    prev_calibrated_state = sensor_manager.is_calibrated
 
     # State & cooldown timers
     consecutive_detection_count = 0
@@ -1316,6 +1373,7 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                     video_name = f"cigarette_video_10s_{event_timestamp_str}.mp4"
                     video_path = cfg.output_dir / video_name
                     save_fps = float(fps if fps >= 8 else cfg.target_fps)
+                    upload_event_id = current_cig_event_id or f"cig_{event_timestamp_str}"
 
                     save_compressed_video_async(
                         list(frame_buffer),
@@ -1325,6 +1383,7 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                         fps=save_fps,
                         event_name="10s SIGARA VIDEOSU",
                         config=cfg,
+                        on_saved=lambda saved_p, eid=upload_event_id: mqtt_client.upload_evidence_async(saved_p, eid),
                     )
                     last_saved_video_name = video_name
 
@@ -1338,6 +1397,52 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                     last_cigarette_notification_time = time.time()
                     recording_post_event = False
                     post_event_counter = 0
+
+            # --- 2B. KALIBRASYON LED GECISI VE DONANIMSAL MQ DUMAN KURALI ---
+            is_cal_now = sensor_manager.is_calibrated
+            if is_cal_now != prev_calibrated_state:
+                if is_cal_now:
+                    feedback.set_normal()
+                elif sensor_manager.is_enabled:
+                    feedback.set_calibrating()
+                prev_calibrated_state = is_cal_now
+
+            live_sensor_snap = sensor_manager.get_latest()
+            if (
+                not live_sensor_snap.is_mock
+                and live_sensor_snap.smoke_detected
+                and (current_time - last_mq_smoke_alert_time) >= cfg.security_cooldown_sec
+            ):
+                mq_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                mq_event_id = f"mq_{mq_ts}"
+                mq_video_name = f"mq_smoke_10s_{mq_ts}.mp4"
+                mq_video_path = cfg.output_dir / mq_video_name
+                save_fps = float(fps if fps >= 8 else cfg.target_fps)
+
+                feedback.trigger_violation_alert()
+                mqtt_client.publish_alert(
+                    event_id=mq_event_id,
+                    reason="mq_smoke_threshold_exceeded",
+                    confidence=1.0,
+                    sensors=_build_sensor_dict(),
+                )
+                save_compressed_video_async(
+                    list(frame_buffer),
+                    mq_video_path,
+                    width=w,
+                    height=h,
+                    fps=save_fps,
+                    event_name="MQ DUMAN VIDEOSU",
+                    config=cfg,
+                    on_saved=lambda saved_p, eid=mq_event_id: mqtt_client.upload_evidence_async(saved_p, eid),
+                )
+                send_alert_notification(
+                    "UYARI: Gaz/Duman Eşiği Aşıldı!",
+                    f"MQ sensörü duman tespit etti ({live_sensor_snap.summary()}). Video: '{mq_video_name}'",
+                    cfg,
+                )
+                voice.speak_async("Uyarı! Ortamda duman veya gaz tespit edildi.")
+                last_mq_smoke_alert_time = current_time
 
             # FPS hesaplama & periyodik GC
             now_fps = time.time()
@@ -1435,6 +1540,13 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                             f"Kamera görüşü 1 dakikadır kapalı/engelli ({block_reason}). Fotoğraf: {blocked_photo_name}",
                             cfg,
                         )
+                        feedback.trigger_violation_alert()
+                        mqtt_client.publish_alert(
+                            event_id=f"block_{now_str}",
+                            reason=f"camera_obstructed:{block_reason}",
+                            confidence=1.0,
+                            sensors=_build_sensor_dict(),
+                        )
                         voice.speak_async("Uyarı! Kamera görüşü engellendi.")
                         last_blocked_notification_time = current_time
             else:
@@ -1456,6 +1568,7 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                     sleep_video_path = cfg.output_dir / sleep_video_name
                     save_fps = float(fps if fps >= 8 else cfg.target_fps)
 
+                    sleep_event_id = f"sleep_{now_str}"
                     save_compressed_video_async(
                         list(frame_buffer),
                         sleep_video_path,
@@ -1464,6 +1577,7 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                         fps=save_fps,
                         event_name="1 DAKIKALIK UYKU VIDEOSU",
                         config=cfg,
+                        on_saved=lambda saved_p, eid=sleep_event_id: mqtt_client.upload_evidence_async(saved_p, eid),
                     )
                     last_saved_video_name = sleep_video_name
 
@@ -1471,6 +1585,13 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                         "UYARI: 1 Dakikadır Uyku Halindesiniz!",
                         f"Gözler kesintisiz 1 dakikadır kapalı tespit edildi! Video: '{sleep_video_name}'",
                         cfg,
+                    )
+                    feedback.trigger_violation_alert()
+                    mqtt_client.publish_alert(
+                        event_id=sleep_event_id,
+                        reason="drowsiness_1min",
+                        confidence=1.0,
+                        sensors=_build_sensor_dict(),
                     )
                     voice.speak_async("Lütfen uyanın! Bir dakikadır uyku halindesiniz.")
                     last_sleep_notification_time = current_time
@@ -1571,9 +1692,17 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
                 recording_post_event = True
                 post_event_counter = 0
                 event_timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                current_cig_event_id = f"cig_{event_timestamp_str}"
                 logger.warning(
                     "SIGARA DOGRULANDI (guven=%%%.0f)! +5 saniyelik kanit videosu kaydediliyor...",
                     best_score * 100.0,
+                )
+                feedback.trigger_violation_alert()
+                mqtt_client.publish_alert(
+                    event_id=current_cig_event_id,
+                    reason="cigarette_detected",
+                    confidence=best_score,
+                    sensors=_build_sensor_dict(),
                 )
                 voice.speak_async("Sigara kullanımı tespit edildi. Kayıt alınıyor.")
 
@@ -1644,6 +1773,8 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
 
     finally:
         logger.info("Kaynaklar temizleniyor...")
+        mqtt_client.stop()
+        feedback.close()
         mp_tracker.close()
         sensor_manager.stop()
 

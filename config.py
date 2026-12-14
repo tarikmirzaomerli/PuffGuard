@@ -7,15 +7,26 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-# Platform detection
-IS_WINDOWS: bool = sys.platform == "win32"
-IS_LINUX: bool = sys.platform.startswith("linux")
-IS_MACOS: bool = sys.platform == "darwin"
-
 # Base paths (strictly relative to project root via pathlib)
 PROJECT_DIR: Path = Path(__file__).resolve().parent
 OUTPUT_DIR: Path = PROJECT_DIR / "cigarettes-foto"
 LOG_FILE: Path = PROJECT_DIR / "puffguard.log"
+DASHBOARD_DIR: Path = PROJECT_DIR / "dashboard"
+DASHBOARD_EVIDENCE_DIR: Path = DASHBOARD_DIR / "evidence"
+LLM_TEST_LOG_FILE: Path = DASHBOARD_DIR / "llm_test_logs.json"
+
+# Load environment variables from `.env` (never hardcode API keys in source files)
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(PROJECT_DIR / ".env", override=False)
+except Exception:
+    pass
+
+# Platform detection
+IS_WINDOWS: bool = sys.platform == "win32"
+IS_LINUX: bool = sys.platform.startswith("linux")
+IS_MACOS: bool = sys.platform == "darwin"
 
 
 def _parse_bool_env(name: str, default: bool) -> bool:
@@ -32,7 +43,6 @@ def _default_headless_mode() -> bool:
         return True
     if IS_WINDOWS:
         return False
-    # macOS or other POSIX without DISPLAY
     return not bool(os.environ.get("DISPLAY"))
 
 
@@ -60,6 +70,26 @@ MQ_MAX_THRESHOLD_VOLT: float = float(os.environ.get("PUFFGUARD_MQ_MAX_THRESHOLD_
 MQ_SMOKE_VOLTAGE_THRESHOLD: float = float(os.environ.get("PUFFGUARD_MQ_VOLTAGE_THRESHOLD", "0.95"))
 DHT22_GPIO_PIN: int = int(os.environ.get("PUFFGUARD_DHT22_GPIO_PIN", "4"))
 
+# Local actuator feedback (Raspberry Pi 5 GPIO: Active-Low Buzzer + RGB LED)
+ENABLE_LOCAL_FEEDBACK: bool = _parse_bool_env("PUFFGUARD_ENABLE_LOCAL_FEEDBACK", True)
+BUZZER_PIN: int = int(os.environ.get("PUFFGUARD_BUZZER_PIN", "22"))   # Active-Low: LOW=ON, HIGH=OFF
+RGB_RED_PIN: int = int(os.environ.get("PUFFGUARD_RGB_RED_PIN", "10"))
+RGB_GREEN_PIN: int = int(os.environ.get("PUFFGUARD_RGB_GREEN_PIN", "18"))
+RGB_BLUE_PIN: int = int(os.environ.get("PUFFGUARD_RGB_BLUE_PIN", "23"))
+
+# MQTT & Hybrid Local/Hotspot/Cloud Transport (loaded from `.env`)
+ENABLE_MQTT: bool = _parse_bool_env("PUFFGUARD_ENABLE_MQTT", True)
+MQTT_BROKER_HOST: str = os.environ.get("MQTT_BROKER_HOST", "broker.emqx.io")
+MQTT_BROKER_PORT: int = int(os.environ.get("MQTT_BROKER_PORT", "1883"))
+MQTT_TOPIC_PREFIX: str = os.environ.get("MQTT_TOPIC_PREFIX", "puffguard/tarikmirza_cabin01").rstrip("/")
+MQTT_TELEMETRY_INTERVAL_SEC: float = float(os.environ.get("PUFFGUARD_MQTT_TELEMETRY_SEC", "3.0"))
+
+# PC Dashboard & LLM Configuration (loaded strictly from `.env`)
+DASHBOARD_PORT: int = int(os.environ.get("DASHBOARD_PORT", "8000"))
+LLM_PROVIDER: str = os.environ.get("LLM_PROVIDER", "gemini").strip().lower()
+LLM_API_KEY: str = os.environ.get("LLM_API_KEY", "").strip()
+LLM_MODEL: str = os.environ.get("LLM_MODEL", "gemini-2.5-flash").strip()
+
 
 @dataclass
 class PuffGuardConfig:
@@ -76,7 +106,7 @@ class PuffGuardConfig:
     worker_cpu_threads: int = 1
     lower_process_priority: bool = True
 
-    # Camera settings (V4L2 on Linux, default backend on Windows; no CAP_DSHOW)
+    # Camera settings (V4L2/Picamera2 on Linux, default backend on Windows)
     camera_index: int = int(os.environ.get("PUFFGUARD_CAMERA_INDEX", "0"))
     frame_width: int = 640
     frame_height: int = 480
@@ -152,6 +182,21 @@ class PuffGuardConfig:
     mq_smoke_voltage_threshold: float = MQ_SMOKE_VOLTAGE_THRESHOLD
     dht22_gpio_pin: int = DHT22_GPIO_PIN
 
+    # Local hardware feedback (Active-Low Buzzer + RGB LED)
+    enable_local_feedback: bool = ENABLE_LOCAL_FEEDBACK
+    buzzer_pin: int = BUZZER_PIN
+    rgb_red_pin: int = RGB_RED_PIN
+    rgb_green_pin: int = RGB_GREEN_PIN
+    rgb_blue_pin: int = RGB_BLUE_PIN
+
+    # MQTT & Dashboard transport
+    enable_mqtt: bool = ENABLE_MQTT
+    mqtt_broker_host: str = MQTT_BROKER_HOST
+    mqtt_broker_port: int = MQTT_BROKER_PORT
+    mqtt_topic_prefix: str = MQTT_TOPIC_PREFIX
+    mqtt_telemetry_interval_sec: float = MQTT_TELEMETRY_INTERVAL_SEC
+    dashboard_port: int = DASHBOARD_PORT
+
     @property
     def ring_buffer_maxlen(self) -> int:
         return max(30, int(self.target_fps * self.ring_buffer_seconds))
@@ -173,7 +218,6 @@ def resolve_model_candidates(project_dir: Path, candidates: tuple[str, ...] | No
     for name in names:
         candidate = project_dir / name
         if candidate.is_dir():
-            # Valid Ultralytics NCNN export directory contains .param and .bin files
             has_param = any(candidate.glob("*.param"))
             has_bin = any(candidate.glob("*.bin"))
             if has_param and has_bin:

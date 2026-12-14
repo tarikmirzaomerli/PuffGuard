@@ -1,9 +1,9 @@
 # Raspberry Pi 5 (Raspberry Pi OS 64-bit / Debian Bookworm ARM64, Python 3.11+)
 # Headless dependencies only — no X11/Qt GUI or Windows-specific packages
 #
-# NOTE (CSI Camera / OV5647):
-# Do NOT install `picamera2` via pip. Install the system package instead:
-#   sudo apt install -y python3-picamera2
+# NOTE (CSI Camera / OV5647 & GPIO):
+# Install system packages via apt:
+#   sudo apt install -y python3-picamera2 python3-gpiozero python3-lgpio
 # and create your venv with system packages enabled:
 #   python3 -m venv --system-site-packages .venv
 #
@@ -19,6 +19,11 @@ onnxruntime>=1.16.0
 numpy>=1.24.0,<2.0.0
 psutil>=5.9.0
 pyttsx3>=2.90
+
+# IoT MQTT, .env & Evidence Upload
+python-dotenv>=1.0.0
+paho-mqtt>=2.1.0
+requests>=2.31.0
 
 # Optional: uncomment for NCNN ARM64 acceleration (after exporting best_ncnn_model)
 # ncnn>=1.0.20240102

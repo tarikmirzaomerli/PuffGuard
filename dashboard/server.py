@@ -1,0 +1,497 @@
+"""PuffGuard PC Web Dashboard Server (FastAPI + MQTT Bridge + Hybrid Evidence Receiver).
+
+Features:
+- Discovers local LAN / Mobile Hotspot IPv4 and publishes `http://<ip>:<port>`
+  to `<prefix>/system/dashboard_url` every 5 seconds via MQTT.
+- Subscribes to `<prefix>/telemetry`, `<prefix>/alerts`, and `<prefix>/video_chunks`.
+- Automatically calls `llm_service.explain_violation_and_draft_alert()` on every
+  incoming alert in a background thread and attaches the explanation to the event.
+- Accepts fast HTTP `POST /api/upload_evidence` MP4 uploads and reassembles
+  fallback Base64 MQTT video chunks into `dashboard/evidence/`.
+- Exposes `POST /api/command` (`SILENCE`, `RECALIBRATE`), `POST /api/llm/advise`,
+  and `POST /api/llm/summarize`.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import re
+import socket
+import sys
+import threading
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+# Ensure project root is importable when executed as `python dashboard/server.py`
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from config import (
+    DASHBOARD_DIR,
+    DASHBOARD_EVIDENCE_DIR,
+    DASHBOARD_PORT,
+    MQTT_BROKER_HOST,
+    MQTT_BROKER_PORT,
+    MQTT_TOPIC_PREFIX,
+)
+from dashboard.llm_service import PuffGuardLLMService
+
+try:
+    import paho.mqtt.client as mqtt
+except Exception:
+    mqtt = None
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("puffguard.dashboard")
+
+
+def _utc_iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def detect_local_ipv4() -> str:
+    """Detect the primary LAN / Mobile Hotspot IPv4 address of this computer."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except Exception:
+        pass
+
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip:
+            return ip
+    except Exception:
+        pass
+
+    return "127.0.0.1"
+
+
+def _sanitize_filename(name: str, fallback: str = "evidence.mp4") -> str:
+    base = Path(name).name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    if not cleaned.lower().endswith(".mp4"):
+        cleaned += ".mp4"
+    return cleaned
+
+
+def _build_mqtt_client(client_id: str) -> Any:
+    if hasattr(mqtt, "CallbackAPIVersion"):
+        return mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id=client_id,
+            clean_session=True,
+        )
+    return mqtt.Client(client_id=client_id, clean_session=True)
+
+
+class CommandRequest(BaseModel):
+    command: str
+
+
+class DashboardHub:
+    """In-memory state, MQTT bridge, Base64 video assembler, and LLM dispatcher."""
+
+    ALLOWED_COMMANDS = {"SILENCE", "RECALIBRATE"}
+    MAX_EVENTS = 100
+    DEVICE_ONLINE_TIMEOUT_SEC = 12.0
+
+    def __init__(
+        self,
+        evidence_dir: Path = DASHBOARD_EVIDENCE_DIR,
+        broker_host: str = MQTT_BROKER_HOST,
+        broker_port: int = MQTT_BROKER_PORT,
+        topic_prefix: str = MQTT_TOPIC_PREFIX,
+        dashboard_port: int = DASHBOARD_PORT,
+        llm_service: Optional[PuffGuardLLMService] = None,
+    ) -> None:
+        self.evidence_dir = Path(evidence_dir)
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
+
+        self.broker_host = broker_host
+        self.broker_port = int(broker_port)
+        self.topic_prefix = topic_prefix.rstrip("/")
+        self.dashboard_port = int(dashboard_port)
+        self.llm = llm_service or PuffGuardLLMService()
+
+        # Topics
+        self.topic_telemetry = f"{self.topic_prefix}/telemetry"
+        self.topic_alerts = f"{self.topic_prefix}/alerts"
+        self.topic_dashboard_url = f"{self.topic_prefix}/system/dashboard_url"
+        self.topic_commands = f"{self.topic_prefix}/commands"
+        self.topic_video_chunks = f"{self.topic_prefix}/video_chunks"
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._mqtt_client: Optional[Any] = None
+        self._mqtt_connected = False
+        self._url_broadcast_thread: Optional[threading.Thread] = None
+
+        self.latest_telemetry: Optional[dict[str, Any]] = None
+        self.telemetry_history: deque[dict[str, Any]] = deque(maxlen=200)
+        self.last_telemetry_epoch: float = 0.0
+        self.events: list[dict[str, Any]] = []
+        self._events_by_id: dict[str, dict[str, Any]] = {}
+        self._chunk_buffers: dict[str, dict[str, Any]] = {}
+        self.latest_air_advice: Optional[dict[str, Any]] = None
+        self.latest_history_summary: Optional[dict[str, Any]] = None
+
+    def get_dashboard_url(self) -> str:
+        ip = detect_local_ipv4()
+        return f"http://{ip}:{self.dashboard_port}"
+
+    def start(self) -> None:
+        self._stop_event.clear()
+        if mqtt is None:
+            logger.warning("paho-mqtt kurulu degil; Dashboard MQTT koprusu pasif.")
+            return
+
+        try:
+            client_id = f"puffguard-dashboard-{int(time.time()) % 100000}"
+            client = _build_mqtt_client(client_id)
+            client.on_connect = self._on_connect
+            client.on_disconnect = self._on_disconnect
+            client.on_message = self._on_message
+            client.reconnect_delay_set(min_delay=2, max_delay=30)
+
+            client.connect_async(self.broker_host, self.broker_port, keepalive=60)
+            client.loop_start()
+            self._mqtt_client = client
+
+            self._url_broadcast_thread = threading.Thread(
+                target=self._broadcast_url_loop,
+                name="DashboardUrlBroadcast",
+                daemon=True,
+            )
+            self._url_broadcast_thread.start()
+            logger.info(
+                "Dashboard MQTT koprusu baslatildi -> %s:%d | URL=%s",
+                self.broker_host,
+                self.broker_port,
+                self.get_dashboard_url(),
+            )
+        except Exception as exc:
+            logger.warning("Dashboard MQTT baslatilamadi: %s", exc)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._url_broadcast_thread is not None and self._url_broadcast_thread.is_alive():
+            self._url_broadcast_thread.join(timeout=2.0)
+        client = self._mqtt_client
+        self._mqtt_client = None
+        if client is not None:
+            try:
+                client.loop_stop()
+            except Exception:
+                pass
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+        with self._lock:
+            self._mqtt_connected = False
+
+    def _on_connect(self, client: Any, _userdata: Any, _flags: Any, reason_code: Any, *_args: Any) -> None:
+        is_ok = (reason_code == 0) or (getattr(reason_code, "is_failure", False) is False)
+        if is_ok:
+            with self._lock:
+                self._mqtt_connected = True
+            client.subscribe([
+                (self.topic_telemetry, 0),
+                (self.topic_alerts, 1),
+                (self.topic_video_chunks, 1),
+            ])
+            logger.info("Dashboard MQTT baglandi ve topic'lere abone oldu (%s).", self.topic_prefix)
+            self._publish_dashboard_url()
+
+    def _on_disconnect(self, _client: Any, _userdata: Any, *_args: Any) -> None:
+        with self._lock:
+            self._mqtt_connected = False
+
+    def _publish_dashboard_url(self) -> None:
+        client = self._mqtt_client
+        if client is None:
+            return
+        try:
+            url = self.get_dashboard_url()
+            client.publish(self.topic_dashboard_url, url, qos=0, retain=True)
+        except Exception as exc:
+            logger.debug("dashboard_url yayin hatasi: %s", exc)
+
+    def _broadcast_url_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if self._mqtt_client is not None:
+                self._publish_dashboard_url()
+            self._stop_event.wait(5.0)
+
+    def _on_message(self, _client: Any, _userdata: Any, msg: Any) -> None:
+        try:
+            topic = str(msg.topic)
+            payload = json.loads(msg.payload.decode("utf-8", errors="ignore"))
+            if topic == self.topic_telemetry:
+                self.ingest_telemetry(payload)
+            elif topic == self.topic_alerts:
+                self.ingest_alert(payload)
+            elif topic == self.topic_video_chunks:
+                self.ingest_video_chunk(payload)
+        except Exception as exc:
+            logger.warning("Dashboard MQTT mesaj hatasi: %s", exc)
+
+    def ingest_telemetry(self, payload: dict[str, Any]) -> None:
+        payload.setdefault("timestamp", _utc_iso_now())
+        with self._lock:
+            self.latest_telemetry = payload
+            self.telemetry_history.append(payload)
+            self.last_telemetry_epoch = time.time()
+
+    def ingest_alert(self, payload: dict[str, Any]) -> dict[str, Any]:
+        event_id = str(payload.get("event_id") or f"evt_{int(time.time())}")
+        with self._lock:
+            existing = self._events_by_id.get(event_id)
+            if existing is not None:
+                existing.update({
+                    "reason": payload.get("reason", existing.get("reason")),
+                    "confidence": payload.get("confidence", existing.get("confidence")),
+                    "sensors": payload.get("sensors", existing.get("sensors")),
+                    "timestamp": payload.get("timestamp", existing.get("timestamp")),
+                })
+                event_obj = existing
+            else:
+                event_obj = {
+                    "event_id": event_id,
+                    "reason": str(payload.get("reason", "violation")),
+                    "confidence": float(payload.get("confidence", 0.0) or 0.0),
+                    "sensors": payload.get("sensors") or {},
+                    "timestamp": str(payload.get("timestamp") or _utc_iso_now()),
+                    "video_url": None,
+                    "video_transport": None,
+                    "llm_analysis": "LLM analizi hazirlaniyor...",
+                    "llm_used_fallback": False,
+                }
+                self.events.insert(0, event_obj)
+                self._events_by_id[event_id] = event_obj
+                if len(self.events) > self.MAX_EVENTS:
+                    removed = self.events.pop()
+                    self._events_by_id.pop(removed["event_id"], None)
+
+        # Run LLM violation explanation asynchronously so MQTT callback stays non-blocking
+        threading.Thread(
+            target=self._run_llm_for_event,
+            args=(event_id, dict(event_obj)),
+            name=f"DashboardLLM-{event_id}",
+            daemon=True,
+        ).start()
+        return event_obj
+
+    def _run_llm_for_event(self, event_id: str, event_snapshot: dict[str, Any]) -> None:
+        result = self.llm.explain_violation_and_draft_alert(event_snapshot)
+        with self._lock:
+            ev = self._events_by_id.get(event_id)
+            if ev is not None:
+                ev["llm_analysis"] = result["analysis"]
+                ev["llm_used_fallback"] = result["used_fallback"]
+
+    def attach_evidence_video(self, event_id: str, filename: str, raw_bytes: bytes, transport: str) -> str:
+        safe_name = _sanitize_filename(filename, fallback=f"{event_id}.mp4")
+        dest_path = self.evidence_dir / safe_name
+        dest_path.write_bytes(raw_bytes)
+        video_url = f"/evidence/{safe_name}"
+
+        with self._lock:
+            ev = self._events_by_id.get(event_id)
+            if ev is None:
+                ev = {
+                    "event_id": event_id,
+                    "reason": "recorded_evidence",
+                    "confidence": 1.0,
+                    "sensors": self.latest_telemetry or {},
+                    "timestamp": _utc_iso_now(),
+                    "video_url": video_url,
+                    "video_transport": transport,
+                    "llm_analysis": None,
+                    "llm_used_fallback": False,
+                }
+                self.events.insert(0, ev)
+                self._events_by_id[event_id] = ev
+            else:
+                ev["video_url"] = video_url
+                ev["video_transport"] = transport
+
+        logger.info("Kanit videosu kaydedildi (%s, %s -> %s)", transport.upper(), event_id, dest_path)
+        return video_url
+
+    def ingest_video_chunk(self, payload: dict[str, Any]) -> Optional[str]:
+        event_id = str(payload.get("event_id") or "")
+        filename = str(payload.get("filename") or f"{event_id}.mp4")
+        chunk_index = int(payload.get("chunk_index", -1))
+        total_chunks = int(payload.get("total_chunks", 0))
+        b64_data = str(payload.get("data") or "")
+
+        if not event_id or chunk_index < 0 or total_chunks <= 0 or not b64_data:
+            return None
+
+        try:
+            raw_chunk = base64.b64decode(b64_data)
+        except Exception:
+            return None
+
+        assembled: Optional[bytes] = None
+        with self._lock:
+            buf = self._chunk_buffers.setdefault(
+                event_id,
+                {"filename": filename, "total": total_chunks, "chunks": {}, "updated": time.time()},
+            )
+            buf["chunks"][chunk_index] = raw_chunk
+            buf["updated"] = time.time()
+
+            if len(buf["chunks"]) >= buf["total"]:
+                try:
+                    assembled = b"".join(buf["chunks"][i] for i in range(buf["total"]))
+                    filename = buf["filename"]
+                    self._chunk_buffers.pop(event_id, None)
+                except KeyError:
+                    assembled = None
+
+        if assembled is not None:
+            return self.attach_evidence_video(event_id, filename, assembled, transport="mqtt")
+        return None
+
+    def send_command(self, command: str) -> dict[str, Any]:
+        cmd = command.strip().upper()
+        if cmd not in self.ALLOWED_COMMANDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Desteklenmeyen komut: '{cmd}'. Izin verilenler: {sorted(self.ALLOWED_COMMANDS)}",
+            )
+
+        payload = {"command": cmd, "timestamp": _utc_iso_now()}
+        published = False
+        if self._mqtt_client is not None:
+            try:
+                info = self._mqtt_client.publish(
+                    self.topic_commands,
+                    json.dumps(payload, ensure_ascii=False),
+                    qos=1,
+                )
+                published = getattr(info, "rc", 0) == 0
+            except Exception as exc:
+                logger.warning("Komut MQTT yayin hatasi (%s): %s", cmd, exc)
+
+        logger.info("Uzaktan komut gonderildi: %s (published=%s)", cmd, published)
+        return {"ok": True, "command": cmd, "published": published, "timestamp": payload["timestamp"]}
+
+    def get_state_snapshot(self) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            device_online = (now - self.last_telemetry_epoch) <= self.DEVICE_ONLINE_TIMEOUT_SEC
+            return {
+                "device_online": device_online,
+                "mqtt_connected": self._mqtt_connected,
+                "dashboard_url": self.get_dashboard_url(),
+                "topic_prefix": self.topic_prefix,
+                "latest_telemetry": self.latest_telemetry,
+                "telemetry_count": len(self.telemetry_history),
+                "events": list(self.events),
+                "latest_air_advice": self.latest_air_advice,
+                "latest_history_summary": self.latest_history_summary,
+                "llm": self.llm.status(),
+                "server_time": _utc_iso_now(),
+            }
+
+
+hub = DashboardHub()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    hub.start()
+    try:
+        yield
+    finally:
+        hub.stop()
+
+
+app = FastAPI(title="PuffGuard IoT Dashboard", version="2.0.0", lifespan=lifespan)
+
+# Serve MP4 evidence videos for HTML5 <video controls>
+DASHBOARD_EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/evidence", StaticFiles(directory=str(DASHBOARD_EVIDENCE_DIR)), name="evidence")
+
+
+@app.get("/")
+async def serve_dashboard() -> FileResponse:
+    return FileResponse(DASHBOARD_DIR / "index.html")
+
+
+@app.get("/api/state")
+async def api_state() -> dict[str, Any]:
+    return hub.get_state_snapshot()
+
+
+@app.post("/api/upload_evidence")
+async def api_upload_evidence(
+    event_id: str = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Bos video dosyasi yuklenemez.")
+
+    video_url = hub.attach_evidence_video(
+        event_id=event_id.strip(),
+        filename=file.filename or f"{event_id}.mp4",
+        raw_bytes=raw_bytes,
+        transport="http",
+    )
+    return {"ok": True, "event_id": event_id, "video_url": video_url, "bytes": len(raw_bytes)}
+
+
+@app.post("/api/command")
+async def api_command(req: CommandRequest) -> dict[str, Any]:
+    return hub.send_command(req.command)
+
+
+@app.post("/api/llm/advise")
+async def api_llm_advise() -> dict[str, Any]:
+    with hub._lock:
+        history = list(hub.telemetry_history)
+    result = hub.llm.advise_air_quality(history)
+    with hub._lock:
+        hub.latest_air_advice = result
+    return result
+
+
+@app.post("/api/llm/summarize")
+async def api_llm_summarize() -> dict[str, Any]:
+    with hub._lock:
+        events = list(hub.events)
+    result = hub.llm.summarize_incident_history(events)
+    with hub._lock:
+        hub.latest_history_summary = result
+    return result
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=DASHBOARD_PORT)
