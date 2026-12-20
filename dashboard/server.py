@@ -19,6 +19,7 @@ import base64
 import json
 import logging
 import re
+import shutil
 import socket
 import sys
 import threading
@@ -106,6 +107,25 @@ def _build_mqtt_client(client_id: str) -> Any:
     return mqtt.Client(client_id=client_id, clean_session=True)
 
 
+def build_ffmpeg_h264_command(src_path: Path, dst_path: Path) -> list[str]:
+    """Build CPU-limited FFmpeg H.264 transcode command (-threads 1, -preset ultrafast, nice -n 15 on Linux)."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-threads", "1",
+        "-i", str(src_path),
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-threads", "1",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(dst_path),
+    ]
+    if sys.platform.startswith("linux") and shutil.which("nice"):
+        cmd = ["nice", "-n", "15", *cmd]
+    return cmd
+
+
 class CommandRequest(BaseModel):
     command: str
 
@@ -143,6 +163,7 @@ class DashboardHub:
         self.topic_video_chunks = f"{self.topic_prefix}/video_chunks"
 
         self._lock = threading.Lock()
+        self._transcode_semaphore = threading.Semaphore(1)
         self._stop_event = threading.Event()
         self._mqtt_client: Optional[Any] = None
         self._mqtt_connected = False
@@ -312,30 +333,41 @@ class DashboardHub:
                 ev["llm_analysis"] = result["analysis"]
                 ev["llm_used_fallback"] = result["used_fallback"]
 
+    def _transcode_to_h264_worker(self, dest_path: Path) -> None:
+        """Transcode MP4 to browser-compatible H.264 on 1 low-priority CPU thread."""
+        tmp_h264 = dest_path.with_name(f"{dest_path.stem}_h264{dest_path.suffix}")
+        with self._transcode_semaphore:
+            try:
+                cmd = build_ffmpeg_h264_command(dest_path, tmp_h264)
+                res = subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=60,
+                )
+                if res.returncode == 0 and tmp_h264.exists() and tmp_h264.stat().st_size > 0:
+                    tmp_h264.replace(dest_path)
+                    logger.info("Kanit videosu H.264 formatina donusturuldu (1 thread): %s", dest_path.name)
+                elif tmp_h264.exists():
+                    tmp_h264.unlink()
+            except Exception as exc:
+                logger.debug("FFmpeg H.264 donusturme atlandi (%s): %s", dest_path.name, exc)
+                if tmp_h264.exists():
+                    try:
+                        tmp_h264.unlink()
+                    except Exception:
+                        pass
+
     def attach_evidence_video(self, event_id: str, filename: str, raw_bytes: bytes, transport: str) -> str:
         safe_name = _sanitize_filename(filename, fallback=f"{event_id}.mp4")
         dest_path = self.evidence_dir / safe_name
         dest_path.write_bytes(raw_bytes)
-        tmp_h264 = dest_path.with_name(f"{dest_path.stem}_h264{dest_path.suffix}")
-        try:
-            res = subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", str(dest_path),
-                    "-c:v", "libx264", "-preset", "ultrafast",
-                    "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                    str(tmp_h264),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-            )
-            if res.returncode == 0 and tmp_h264.exists() and tmp_h264.stat().st_size > 0:
-                tmp_h264.replace(dest_path)
-            elif tmp_h264.exists():
-                tmp_h264.unlink()
-        except Exception:
-            if tmp_h264.exists():
-                tmp_h264.unlink()
+        threading.Thread(
+            target=self._transcode_to_h264_worker,
+            args=(dest_path,),
+            name=f"PuffGuardFFmpeg-{event_id}",
+            daemon=True,
+        ).start()
         video_url = f"/evidence/{safe_name}"
 
         with self._lock:

@@ -334,6 +334,147 @@ def cleanup_old_recordings(
     return deleted_count
 
 
+class AsyncEvidenceVideoWriter:
+    """Non-blocking background MP4 writer fed via bounded `queue.Queue`.
+
+    Writes optional pre-event JPEG-compressed ring-buffer frames first, then
+    streams live raw BGR frames without blocking `cap.read()`. If the writer
+    thread ever falls behind disk I/O, the oldest queued frame is dropped so
+    the main camera capture FPS remains completely stable.
+    """
+
+    def __init__(
+        self,
+        video_path: Path,
+        width: int,
+        height: int,
+        fps: float,
+        event_name: str = "VIDEO",
+        pre_event_jpeg_frames: Optional[list[np.ndarray]] = None,
+        config: Optional[PuffGuardConfig] = None,
+        on_saved: Optional[Callable[[Path], None]] = None,
+        max_queue_size: int = 64,
+    ) -> None:
+        self.video_path = Path(video_path)
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = max(10.0, min(30.0, float(fps)))
+        self.event_name = event_name
+        self._pre_event_frames: list[np.ndarray] = list(pre_event_jpeg_frames or [])
+        self._config = config
+        self._on_saved = on_saved
+
+        self._queue: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=max(4, int(max_queue_size)))
+        self._closed = False
+        self.dropped_frames = 0
+        self.written_frames = 0
+        self._thread = threading.Thread(
+            target=self._writer_loop,
+            name=f"PuffGuardVideoWriter-{self.video_path.stem}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def enqueue_frame(self, raw_frame: np.ndarray) -> None:
+        """Push a raw frame without blocking; drop oldest queued frame if full."""
+        if self._closed or raw_frame is None:
+            return
+        frame_copy = raw_frame.copy()
+        try:
+            self._queue.put_nowait(frame_copy)
+        except queue.Full:
+            # Drop oldest queued frame to keep camera loop FPS steady
+            try:
+                self._queue.get_nowait()
+                self.dropped_frames += 1
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(frame_copy)
+            except queue.Full:
+                self.dropped_frames += 1
+
+    def finish(self, wait: bool = False, timeout: float = 5.0) -> None:
+        """Signal end-of-stream so background thread finalizes MP4 and runs callbacks."""
+        if not self._closed:
+            self._closed = True
+            while True:
+                try:
+                    self._queue.put_nowait(None)
+                    break
+                except queue.Full:
+                    try:
+                        self._queue.get_nowait()
+                        self.dropped_frames += 1
+                    except queue.Empty:
+                        break
+        if wait and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def _write_bgr(self, out: cv2.VideoWriter, raw_frame: np.ndarray) -> None:
+        if raw_frame.shape[1] != self.width or raw_frame.shape[0] != self.height:
+            raw_frame = cv2.resize(raw_frame, (self.width, self.height))
+        out.write(raw_frame)
+        self.written_frames += 1
+
+    def _writer_loop(self) -> None:
+        out: Optional[cv2.VideoWriter] = None
+        saved_ok = False
+        try:
+            self.video_path.parent.mkdir(parents=True, exist_ok=True)
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            out = cv2.VideoWriter(str(self.video_path), fourcc, self.fps, (self.width, self.height))
+            if not out.isOpened():
+                logger.error("VideoWriter acilamadi: %s", self.video_path)
+                return
+
+            # 1. Flush pre-event JPEG-compressed ring buffer frames first
+            for enc_frame in self._pre_event_frames:
+                raw_frame = cv2.imdecode(enc_frame, cv2.IMREAD_COLOR)
+                if raw_frame is not None:
+                    self._write_bgr(out, raw_frame)
+            self._pre_event_frames.clear()
+
+            # 2. Stream live raw frames until None sentinel arrives
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    break
+                self._write_bgr(out, item)
+
+            saved_ok = True
+            logger.info(
+                "%s KAYDEDILDI (%d kare, atlanan=%d, %.1f FPS) -> %s",
+                self.event_name,
+                self.written_frames,
+                self.dropped_frames,
+                self.fps,
+                self.video_path,
+            )
+        except Exception as exc:
+            logger.error("Video kaydetme hatasi (%s): %s", self.video_path, exc)
+        finally:
+            self._pre_event_frames.clear()
+            if out is not None:
+                out.release()
+            if saved_ok:
+                if self._on_saved is not None:
+                    try:
+                        self._on_saved(self.video_path)
+                    except Exception as exc:
+                        logger.warning("Video kayit sonrasi callback hatasi (%s): %s", self.video_path.name, exc)
+                if self._config is not None:
+                    cleanup_old_recordings(
+                        recordings_dir=self._config.output_dir,
+                        max_recordings_mb=self._config.max_recordings_mb,
+                        max_recordings_count=self._config.max_recordings_count,
+                        min_free_disk_mb=self._config.min_free_disk_mb,
+                    )
+                else:
+                    cleanup_old_recordings(recordings_dir=self.video_path.parent)
+            gc.collect()
+
+
 def save_compressed_video_async(
     compressed_frames_list: list[np.ndarray],
     video_path: Path,
@@ -343,55 +484,20 @@ def save_compressed_video_async(
     event_name: str = "VIDEO",
     config: Optional[PuffGuardConfig] = None,
     on_saved: Optional[Callable[[Path], None]] = None,
-) -> None:
-    """Decode JPEG-compressed ring buffer frames into MP4 on a background thread."""
-    def _save() -> None:
-        out = None
-        saved_ok = False
-        try:
-            video_path.parent.mkdir(parents=True, exist_ok=True)
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            safe_fps = max(10.0, min(30.0, float(fps)))
-            out = cv2.VideoWriter(str(video_path), fourcc, safe_fps, (width, height))
-            if not out.isOpened():
-                logger.error("VideoWriter acilamadi: %s", video_path)
-                return
-
-            written = 0
-            for enc_frame in compressed_frames_list:
-                raw_frame = cv2.imdecode(enc_frame, cv2.IMREAD_COLOR)
-                if raw_frame is not None:
-                    if raw_frame.shape[1] != width or raw_frame.shape[0] != height:
-                        raw_frame = cv2.resize(raw_frame, (width, height))
-                    out.write(raw_frame)
-                    written += 1
-
-            saved_ok = True
-            logger.info("%s KAYDEDILDI (%d kare, %.1f FPS) -> %s", event_name, written, safe_fps, video_path)
-        except Exception as exc:
-            logger.error("Video kaydetme hatasi (%s): %s", video_path, exc)
-        finally:
-            if out is not None:
-                out.release()
-            compressed_frames_list.clear()
-            if saved_ok:
-                if on_saved is not None:
-                    try:
-                        on_saved(video_path)
-                    except Exception as exc:
-                        logger.warning("Video kayit sonrasi callback hatasi (%s): %s", video_path.name, exc)
-                if config is not None:
-                    cleanup_old_recordings(
-                        recordings_dir=config.output_dir,
-                        max_recordings_mb=config.max_recordings_mb,
-                        max_recordings_count=config.max_recordings_count,
-                        min_free_disk_mb=config.min_free_disk_mb,
-                    )
-                else:
-                    cleanup_old_recordings(recordings_dir=video_path.parent)
-            gc.collect()
-
-    threading.Thread(target=_save, name="PuffGuardVideoWriter", daemon=True).start()
+) -> AsyncEvidenceVideoWriter:
+    """Save a JPEG-compressed snapshot buffer asynchronously via AsyncEvidenceVideoWriter."""
+    writer = AsyncEvidenceVideoWriter(
+        video_path=video_path,
+        width=width,
+        height=height,
+        fps=fps,
+        event_name=event_name,
+        pre_event_jpeg_frames=compressed_frames_list,
+        config=config,
+        on_saved=on_saved,
+    )
+    writer.finish(wait=False)
+    return writer
 
 
 def calculate_distance(p1: tuple[float, float], p2: tuple[float, float]) -> float:
@@ -1223,10 +1329,13 @@ def main(
     # Ring buffer storing JPEG-compressed frames for 10s rolling evidence video
     frame_buffer: deque[np.ndarray] = deque(maxlen=cfg.ring_buffer_maxlen)
     recording_post_event = False
+    active_video_writer: Optional[AsyncEvidenceVideoWriter] = None
+    active_video_name = ""
     post_event_counter = 0
     event_timestamp_str = ""
     current_cig_event_id = ""
     last_mq_smoke_alert_time = 0.0
+    last_gc_time = time.time()
     prev_calibrated_state = sensor_manager.is_calibrated
 
     # State & cooldown timers
@@ -1360,46 +1469,35 @@ def main(
             frame_counter += 1
             fps_frame_counter += 1
 
-            # Memory-friendly JPEG compressed ring buffer (10s)
-            ok_enc, enc_frame = cv2.imencode(
-                ".jpg",
-                frame,
-                [cv2.IMWRITE_JPEG_QUALITY, cfg.jpeg_quality],
-            )
-            if ok_enc:
-                frame_buffer.append(enc_frame)
-
-            # --- 2. SIGARA ICIN 5 SANIYE SONRASI KARE TOPLAMA VE MP4 KAYDI ---
-            if recording_post_event:
+            # --- 2. NON-BLOCKING VIDEO KAYDI VE RING BUFFER ---
+            if recording_post_event and active_video_writer is not None:
+                # Akici video icin ham kareyi bloklamadan arka plan kuyruguna gonder (JPEG re-encode atlanir)
+                active_video_writer.enqueue_frame(frame)
                 post_event_counter += 1
                 if post_event_counter >= cfg.post_event_frames_required:
-                    video_name = f"cigarette_video_10s_{event_timestamp_str}.mp4"
-                    video_path = cfg.output_dir / video_name
-                    save_fps = float(fps if fps >= 8 else cfg.target_fps)
-                    upload_event_id = current_cig_event_id or f"cig_{event_timestamp_str}"
-
-                    save_compressed_video_async(
-                        list(frame_buffer),
-                        video_path,
-                        width=w,
-                        height=h,
-                        fps=save_fps,
-                        event_name="10s SIGARA VIDEOSU",
-                        config=cfg,
-                        on_saved=lambda saved_p, eid=upload_event_id: mqtt_client.upload_evidence_async(saved_p, eid),
-                    )
-                    last_saved_video_name = video_name
+                    active_video_writer.finish(wait=False)
+                    active_video_writer = None
+                    last_saved_video_name = active_video_name
 
                     sensor_snapshot = sensor_manager.get_latest()
                     send_alert_notification(
                         "Uyarı: Sigara Doğrulandı!",
-                        f"10 saniyelik video '{video_name}' kaydedildi. ({sensor_snapshot.summary()})",
+                        f"10 saniyelik video '{active_video_name}' kaydedildi. ({sensor_snapshot.summary()})",
                         cfg,
                     )
 
                     last_cigarette_notification_time = time.time()
                     recording_post_event = False
                     post_event_counter = 0
+            else:
+                # Normal izlemede bellek dostu JPEG sikistirmali ring-buffer (10sn)
+                ok_enc, enc_frame = cv2.imencode(
+                    ".jpg",
+                    frame,
+                    [cv2.IMWRITE_JPEG_QUALITY, cfg.jpeg_quality],
+                )
+                if ok_enc:
+                    frame_buffer.append(enc_frame)
 
             # --- 2B. KALIBRASYON LED GECISI VE DONANIMSAL MQ DUMAN KURALI ---
             is_cal_now = sensor_manager.is_calibrated
@@ -1447,16 +1545,20 @@ def main(
                 voice.speak_async("Uyarı! Ortamda duman veya gaz tespit edildi.")
                 last_mq_smoke_alert_time = current_time
 
-            # FPS hesaplama & periyodik GC
+            # FPS hesaplama & seyrek GC (her 1sn yerine 15sn'de bir; kayit sirasinda stutter onler)
             now_fps = time.time()
             if now_fps - fps_start_time >= 1.0:
                 fps = fps_frame_counter
                 fps_frame_counter = 0
                 fps_start_time = now_fps
+            if not recording_post_event and (now_fps - last_gc_time) >= 15.0:
                 gc.collect()
+                last_gc_time = now_fps
 
             # --- 3. FRAME SKIPPING: MEDIAPIPE (SOLUTIONS / TASKS) + OBSTRUCTION ---
-            if frame_counter % cfg.ai_frame_skip == 0:
+            # Kayit aktifken agir AI cikarimini seyrelterek video kaydini akici tut
+            effective_ai_skip = max(cfg.ai_frame_skip, 3) if recording_post_event else cfg.ai_frame_skip
+            if frame_counter % effective_ai_skip == 0:
                 face_lms = None
                 hand_lms = None
                 if mp_tracker.enabled:
@@ -1639,7 +1741,8 @@ def main(
 
                 if is_yolo_active and roi_rect is not None and worker_proc is not None and worker_proc.is_alive():
                     yolo_dispatch_counter += 1
-                    if yolo_dispatch_counter % cfg.yolo_frame_skip == 0 and yolo_in_queue.empty():
+                    effective_yolo_skip = max(cfg.yolo_frame_skip, 3) if recording_post_event else cfg.yolo_frame_skip
+                    if yolo_dispatch_counter % effective_yolo_skip == 0 and yolo_in_queue.empty():
                         rx1, ry1, rx2, ry2 = roi_rect
                         roi_crop = frame[ry1:ry2, rx1:rx2]
                         cw = rx2 - rx1
@@ -1696,6 +1799,22 @@ def main(
                 post_event_counter = 0
                 event_timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
                 current_cig_event_id = f"cig_{event_timestamp_str}"
+                active_video_name = f"cigarette_video_10s_{event_timestamp_str}.mp4"
+                active_video_path = cfg.output_dir / active_video_name
+                save_fps = float(fps if fps >= 8 else cfg.target_fps)
+                pre_frames = list(frame_buffer)[-cfg.post_event_frames_required :]
+
+                # 5sn oncesi tamponu + canli 5sn ham kareleri arka plan kuyruguyla kesintisiz yaz
+                active_video_writer = AsyncEvidenceVideoWriter(
+                    video_path=active_video_path,
+                    width=w,
+                    height=h,
+                    fps=save_fps,
+                    event_name="10s SIGARA VIDEOSU",
+                    pre_event_jpeg_frames=pre_frames,
+                    config=cfg,
+                    on_saved=lambda saved_p, eid=current_cig_event_id: mqtt_client.upload_evidence_async(saved_p, eid),
+                )
                 logger.warning(
                     "SIGARA DOGRULANDI (guven=%%%.0f)! +5 saniyelik kanit videosu kaydediliyor...",
                     best_score * 100.0,
@@ -1776,6 +1895,11 @@ def main(
 
     finally:
         logger.info("Kaynaklar temizleniyor...")
+        if active_video_writer is not None:
+            try:
+                active_video_writer.finish(wait=True, timeout=3.0)
+            except Exception:
+                pass
         mqtt_client.stop()
         feedback.close()
         mp_tracker.close()
