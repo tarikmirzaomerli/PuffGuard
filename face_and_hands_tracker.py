@@ -999,8 +999,9 @@ def yolo_multiprocess_worker(
                         cls_name = str(names.get(cls_id, "")).strip().lower()
                         is_target_class = cls_name in allowed_set
                     else:
-                        cls_name = "cigarette"
-                        is_target_class = cls_id == 0
+                        # best.pt class map: {0: 'cigarette', 1: 'person', 2: 'smoke'}
+                        cls_name = "cigarette" if cls_id == 0 else ("smoke" if cls_id == 2 else "")
+                        is_target_class = cls_name in allowed_set
 
                     if is_target_class and conf >= confidence_threshold:
                         bx1, by1, bx2, by2 = map(int, box.xyxy[0])
@@ -1179,83 +1180,151 @@ def _render_gui_overlays(
     cv2.putText(frame, status_text, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.40, system_status_color, 1)
 
 
+def is_valid_cigarette_box(
+    fx1: int,
+    fy1: int,
+    fx2: int,
+    fy2: int,
+    cls_name: str,
+    frame_w: int,
+    frame_h: int,
+    min_area_px: int = 250,
+    max_cig_area_ratio: float = 0.25,
+    min_cig_aspect: float = 1.20,
+    max_cig_aspect: float = 10.0,
+) -> bool:
+    """Reject tiny noise specks and non-cigarette background bounding boxes."""
+    bw = max(0, int(fx2) - int(fx1))
+    bh = max(0, int(fy2) - int(fy1))
+    if bw < 8 or bh < 8:
+        return False
+
+    area = bw * bh
+    frame_area = max(1, int(frame_w) * int(frame_h))
+    if area < min_area_px:
+        return False
+
+    label = str(cls_name).strip().lower()
+    if label == "smoke":
+        return area <= int(frame_area * 0.50)
+
+    if label != "cigarette":
+        return False
+
+    if area > int(frame_area * max_cig_area_ratio):
+        return False
+
+    aspect = max(bw / float(bh), bh / float(bw))
+    if aspect < min_cig_aspect or aspect > max_cig_aspect:
+        return False
+
+    return True
+
+
 def update_cigarette_detection_state(
     fresh_yolo_result: Optional[list[tuple[int, int, int, int, str, float]]],
     detected_objects: list[tuple[int, int, int, int, str, float]],
     best_score: float,
     consecutive_detection_count: int,
+    recent_yolo_hits: deque[bool],
     last_seen_time: float,
     current_time: float,
     is_yolo_active: bool,
     is_camera_obstructed: bool,
-    min_yolo_conf: float,
-    required_consecutive_detections: int,
-    stale_timeout_sec: float,
+    frame_w: int = 640,
+    frame_h: int = 480,
+    has_face_or_hand: bool = False,
     hand_mouth_active: bool = False,
-    hand_mouth_boost: float = 0.08,
-) -> tuple[list[tuple[int, int, int, int, str, float]], float, int, float, bool]:
-    """Update smoking confirmation state from real YOLOv8 detections (works with or without face).
+    base_yolo_conf: float = 0.62,
+    context_yolo_conf: float = 0.52,
+    no_context_yolo_conf: float = 0.72,
+    debounce_min_hits: int = 3,
+    hand_mouth_min_consecutive: int = 2,
+    no_context_min_consecutive: int = 5,
+    stale_timeout_sec: float = 1.5,
+    min_box_area_px: int = 250,
+    max_cig_area_ratio: float = 0.25,
+    min_cig_aspect: float = 1.20,
+    max_cig_aspect: float = 10.0,
+) -> tuple[list[tuple[int, int, int, int, str, float]], float, int, float, bool, str, float]:
+    """Face-gated, temporal-debounced smoking confirmation with geometry filtering.
 
-    Invariants:
-    - Hand-near-mouth proximity alone (raw YOLO conf == 0) NEVER confirms smoking.
-    - A standalone high-confidence YOLOv8 detection (`raw_conf >= min_yolo_conf`, e.g. 0.45)
-      confirms directly even when `NO_FACE` (no face/hand lock).
-    - When `hand_mouth_active` is True, a real YOLOv8 detection receives `+hand_mouth_boost`
-      corroboration and confirms after `required_consecutive_detections` consecutive hits.
-    - Intermediate frames without a fresh YOLO result preserve the last detection without
-      inflating `consecutive_detection_count`.
+    Rules:
+    - When `is_yolo_active` is False (e.g., `NO_FACE`), immediately resets all detection state.
+    - NEVER triggers on a single frame.
+    - Only accepts `cigarette` / `smoke` boxes passing area & aspect-ratio checks.
+    - When face is detected (`has_face_or_hand=True`, threshold `>= 0.52`):
+        * Confirms on `>= 2` consecutive hits if hand+mouth proximity is active
+          (`cigarette_face_hand_mouth_2consec`)
+        * Or `>= 3` consecutive hits in face/mouth ROI (`cigarette_face_3consec`)
+    - Fallback when MediaPipe is completely disabled (`has_face_or_hand=False`):
+        * Requires `>= 0.72` for `>= 5` consecutive hits (`cigarette_no_context_high_conf_5consec`).
     """
+    active_threshold = context_yolo_conf if (has_face_or_hand or hand_mouth_active) else max(base_yolo_conf, no_context_yolo_conf)
+
     if is_camera_obstructed or not is_yolo_active:
-        return [], 0.0, 0, last_seen_time, False
+        recent_yolo_hits.clear()
+        return [], 0.0, 0, last_seen_time, False, "", active_threshold
 
-    direct_standalone_hit = False
     if fresh_yolo_result is not None:
-        boost = hand_mouth_boost if hand_mouth_active else 0.0
         valid_detections: list[tuple[int, int, int, int, str, float]] = []
-        raw_best = 0.0
-        eff_best = 0.0
-
         for box in fresh_yolo_result:
-            raw_conf = float(box[5])
-            eff_conf = min(1.0, raw_conf + boost)
-            if eff_conf >= min_yolo_conf:
-                valid_detections.append(box)
-                if raw_conf > raw_best:
-                    raw_best = raw_conf
-                if eff_conf > eff_best:
-                    eff_best = eff_conf
+            fx1, fy1, fx2, fy2, cls_name, conf = box
+            conf_f = float(conf)
+            if conf_f < active_threshold:
+                continue
+            if not is_valid_cigarette_box(
+                fx1, fy1, fx2, fy2, cls_name, frame_w, frame_h,
+                min_area_px=min_box_area_px,
+                max_cig_area_ratio=max_cig_area_ratio,
+                min_cig_aspect=min_cig_aspect,
+                max_cig_aspect=max_cig_aspect,
+            ):
+                continue
+            valid_detections.append((fx1, fy1, fx2, fy2, cls_name, conf_f))
 
         if valid_detections:
             detected_objects = valid_detections
-            best_score = eff_best
+            best_score = max(float(box[5]) for box in valid_detections)
             last_seen_time = current_time
             consecutive_detection_count += 1
-            if raw_best >= min_yolo_conf:
-                direct_standalone_hit = True
+            recent_yolo_hits.append(True)
         else:
             detected_objects = []
             best_score = 0.0
             consecutive_detection_count = 0
+            recent_yolo_hits.append(False)
     elif detected_objects and (current_time - last_seen_time) > stale_timeout_sec:
         detected_objects = []
         best_score = 0.0
         consecutive_detection_count = 0
+        recent_yolo_hits.clear()
 
-    has_strong_standalone = bool(detected_objects) and any(
-        float(box[5]) >= min_yolo_conf for box in detected_objects
+    is_cig_confirmed = False
+    trigger_reason = ""
+
+    if bool(detected_objects) and best_score >= active_threshold:
+        if not (has_face_or_hand or hand_mouth_active):
+            if consecutive_detection_count >= no_context_min_consecutive:
+                is_cig_confirmed = True
+                trigger_reason = "cigarette_no_context_high_conf_5consec"
+        else:
+            if hand_mouth_active and consecutive_detection_count >= hand_mouth_min_consecutive:
+                is_cig_confirmed = True
+                trigger_reason = "cigarette_face_hand_mouth_2consec"
+            elif consecutive_detection_count >= debounce_min_hits:
+                is_cig_confirmed = True
+                trigger_reason = "cigarette_face_3consec"
+
+    return (
+        detected_objects,
+        best_score,
+        consecutive_detection_count,
+        last_seen_time,
+        is_cig_confirmed,
+        trigger_reason,
+        active_threshold,
     )
-    is_cig_confirmed = (
-        is_yolo_active
-        and not is_camera_obstructed
-        and bool(detected_objects)
-        and best_score >= min_yolo_conf
-        and (
-            direct_standalone_hit
-            or has_strong_standalone
-            or consecutive_detection_count >= required_consecutive_detections
-        )
-    )
-    return detected_objects, best_score, consecutive_detection_count, last_seen_time, is_cig_confirmed
 
 
 def main(
@@ -1381,8 +1450,8 @@ def main(
     worker_proc: Optional[Any] = None
 
     if candidate_strs:
-        # Worker uses lower yolo_confidence floor so hand-mouth corroboration boost can evaluate borderline hits
-        effective_yolo_conf = min(cfg.yolo_confidence, cfg.min_yolo_conf)
+        # Worker uses context floor (0.52) so main loop applies geometry + context thresholds cleanly
+        effective_yolo_conf = min(cfg.yolo_confidence, cfg.context_yolo_conf, cfg.min_yolo_conf)
         worker_proc = mp_ctx.Process(
             target=yolo_multiprocess_worker,
             args=(
@@ -1435,8 +1504,10 @@ def main(
     consecutive_read_failures = 0
 
     detected_objects: list[tuple[int, int, int, int, str, float]] = []
+    recent_yolo_hits: deque[bool] = deque(maxlen=cfg.debounce_window_size)
     best_score = 0.0
     last_seen_time = 0.0
+    prev_yolo_active = False
 
     # Cached MediaPipe state across skipped frames
     cached_has_face = False
@@ -1778,48 +1849,61 @@ def main(
             else:
                 sleep_start_time = None
 
-            # --- 6. SUREKLI AKTIF MULTIPROCESSING YOLO (NO_FACE KILIDI YOK, 3 KAREDE 1 CIKARIM) ---
-            is_yolo_active = not is_camera_obstructed
+            # --- 6. YUZ-TETIKLEMELI MULTIPROCESSING YOLO (NO_FACE -> yolo_aktif=False) ---
+            # Orijinal mimari: Yalnizca MediaPipe yuz/agiz algiladiginda (FACE_DETECTED) YOLO aktif olur.
+            is_yolo_active = False
             hand_mouth_active = False
             roi_rect: Optional[tuple[int, int, int, int]] = None
             remaining_buf = 0.0
             fresh_yolo_result: Optional[list[tuple[int, int, int, int, str, float]]] = None
 
-            if is_yolo_active:
-                # Yuz + el-agiz varsa ek dogrulama ve yakinlastirilmis agiz ROI'si kullan;
-                # yuz yoksa (NO_FACE) veya el agizda degilse tam karede YOLO'yu surekli calistir.
-                if mp_tracker.enabled and lip_center is not None:
-                    roi_size = max(150, int(eye_distance * 2.2))
-                    half_sz = roi_size // 2
+            if not is_camera_obstructed:
+                if mp_tracker.enabled:
+                    if has_face and lip_center is not None:
+                        # Yuz algilandigi an gecikmesiz yolo_aktif=True!
+                        is_yolo_active = True
+                        roi_size = max(180, int(eye_distance * 2.6))
+                        half_sz = roi_size // 2
 
-                    rx1 = max(0, lip_center[0] - half_sz)
-                    ry1 = max(0, lip_center[1] - half_sz)
-                    rx2 = min(w, rx1 + roi_size)
-                    ry2 = min(h, ry1 + roi_size)
+                        rx1 = max(0, lip_center[0] - half_sz)
+                        ry1 = max(0, lip_center[1] - half_sz)
+                        rx2 = min(w, rx1 + roi_size)
+                        ry2 = min(h, ry1 + roi_size)
 
-                    if rx2 - rx1 < roi_size and rx1 > 0:
-                        rx1 = max(0, rx2 - roi_size)
-                    if ry2 - ry1 < roi_size and ry1 > 0:
-                        ry1 = max(0, ry2 - roi_size)
+                        if rx2 - rx1 < roi_size and rx1 > 0:
+                            rx1 = max(0, rx2 - roi_size)
+                        if ry2 - ry1 < roi_size and ry1 > 0:
+                            ry1 = max(0, ry2 - roi_size)
 
-                    if hand_pos is not None:
-                        hand_dist = calculate_distance(hand_pos, lip_center)
-                        if hand_dist <= (roi_size * 1.25):
-                            last_hand_near_mouth_time = current_time
+                        roi_rect = (rx1, ry1, rx2, ry2)
 
-                    remaining_buf = max(0.0, cfg.yolo_buffer_window_sec - (current_time - last_hand_near_mouth_time))
-                    hand_mouth_active = remaining_buf > 0.0
-                    roi_rect = (rx1, ry1, rx2, ry2) if hand_mouth_active else (0, 0, w, h)
+                        if hand_pos is not None:
+                            hand_dist = calculate_distance(hand_pos, lip_center)
+                            if hand_dist <= (roi_size * 1.25):
+                                last_hand_near_mouth_time = current_time
+
+                        remaining_buf = max(0.0, cfg.yolo_buffer_window_sec - (current_time - last_hand_near_mouth_time))
+                        hand_mouth_active = remaining_buf > 0.0
+                    else:
+                        # NO_FACE -> YOLOv8 kesinlikle calismaz
+                        is_yolo_active = False
                 else:
+                    # Graceful fallback: MediaPipe tamamen devre disiysa tam karede calis
                     roi_rect = (0, 0, w, h)
+                    is_yolo_active = True
 
-                # YOLOv8 cikarimini her 3 karede 1 calistir (frame_counter % 3 == 0); ara karelerde son sonucu koru
+                just_activated_yolo = is_yolo_active and not prev_yolo_active
+                prev_yolo_active = is_yolo_active
+
+                # Yuz kilitlendiginde ilk kareyi gecikmesiz gonder, sonrasinda MediaPipe ile cakismayacak sekilde 3 karede 1 (frame_counter % 3 == 1)
                 effective_yolo_skip = max(cfg.yolo_frame_skip, 3)
+                should_dispatch_yolo = just_activated_yolo or ((frame_counter % effective_yolo_skip) == 1)
                 if (
-                    roi_rect is not None
+                    is_yolo_active
+                    and roi_rect is not None
                     and worker_proc is not None
                     and worker_proc.is_alive()
-                    and (frame_counter % effective_yolo_skip == 0)
+                    and should_dispatch_yolo
                     and yolo_in_queue.empty()
                 ):
                     rx1, ry1, rx2, ry2 = roi_rect
@@ -1832,21 +1916,28 @@ def main(
                         except queue.Full:
                             pass
 
-                # Non-blocking read of fresh YOLO worker output
-                try:
-                    fresh_yolo_result = yolo_out_queue.get_nowait()
-                except queue.Empty:
-                    pass
+                if is_yolo_active:
+                    try:
+                        fresh_yolo_result = yolo_out_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                else:
+                    # NO_FACE durumunda kuyruktaki eski YOLO sonuclarini temizle
+                    try:
+                        while True:
+                            yolo_out_queue.get_nowait()
+                    except queue.Empty:
+                        pass
             else:
-                # Drain any stale queued YOLO output when camera is blocked
+                prev_yolo_active = False
                 try:
                     while True:
                         yolo_out_queue.get_nowait()
                 except queue.Empty:
                     pass
 
-            # --- 7. SIGARA DOGRULAMA VE 15 DK COOLDOWN (YUZSUZ DE DOGRUDAN TETIKLER) ---
-            min_yolo_conf = cfg.min_yolo_conf
+            # --- 7. SIKI SIGARA DOGRULAMA (TEMPORAL DEBOUNCE + GEOMETRI + YUZ/EL BAGLAMI) ---
+            has_face_or_hand = bool(has_face or (hand_pos is not None))
             raw_yolo_conf = (
                 max((float(box[5]) for box in fresh_yolo_result), default=0.0)
                 if fresh_yolo_result
@@ -1858,37 +1949,58 @@ def main(
                 consecutive_detection_count,
                 last_seen_time,
                 is_cig_confirmed,
+                trigger_reason,
+                active_conf_threshold,
             ) = update_cigarette_detection_state(
                 fresh_yolo_result=fresh_yolo_result,
                 detected_objects=detected_objects,
                 best_score=best_score,
                 consecutive_detection_count=consecutive_detection_count,
+                recent_yolo_hits=recent_yolo_hits,
                 last_seen_time=last_seen_time,
                 current_time=current_time,
                 is_yolo_active=is_yolo_active,
                 is_camera_obstructed=is_camera_obstructed,
-                min_yolo_conf=min_yolo_conf,
-                required_consecutive_detections=cfg.required_consecutive_frames,
-                stale_timeout_sec=cfg.detection_stale_timeout_sec,
+                frame_w=w,
+                frame_h=h,
+                has_face_or_hand=has_face_or_hand,
                 hand_mouth_active=hand_mouth_active,
-                hand_mouth_boost=cfg.hand_mouth_conf_boost,
+                base_yolo_conf=cfg.min_yolo_conf,
+                context_yolo_conf=cfg.context_yolo_conf,
+                no_context_yolo_conf=cfg.no_context_yolo_conf,
+                debounce_min_hits=cfg.debounce_min_hits,
+                hand_mouth_min_consecutive=cfg.hand_mouth_min_consecutive,
+                no_context_min_consecutive=cfg.no_context_min_consecutive,
+                stale_timeout_sec=cfg.detection_stale_timeout_sec,
+                min_box_area_px=cfg.min_box_area_px,
+                max_cig_area_ratio=cfg.max_cigarette_area_ratio,
+                min_cig_aspect=cfg.min_cigarette_aspect_ratio,
+                max_cig_aspect=cfg.max_cigarette_aspect_ratio,
             )
 
             cig_cooldown_remaining = max(0.0, cfg.cigarette_cooldown_sec - (current_time - last_cigarette_notification_time))
             in_cig_cooldown = (current_time - last_cigarette_notification_time) < cfg.cigarette_cooldown_sec
 
             alarm_triggered = bool(
-                is_cig_confirmed and best_score >= min_yolo_conf and not in_cig_cooldown and not recording_post_event
+                is_cig_confirmed
+                and best_score >= active_conf_threshold
+                and not in_cig_cooldown
+                and not recording_post_event
             )
             if raw_yolo_conf > 0.0 or alarm_triggered:
                 logger.info(
-                    "[TESPIT] yolo_conf=%.2f hand_mouth=%s smoke=%s alarm_triggered=%s (effective_conf=%.2f, face=%s)",
+                    "[TESPIT] yolo_conf=%.2f hand_mouth=%s smoke=%s alarm_triggered=%s "
+                    "(reason=%s, consecutive_hits=%d, window_hits=%d/%d, threshold=%.2f, face_or_hand=%s)",
                     raw_yolo_conf,
                     hand_mouth_active,
                     live_sensor_snap.smoke_detected,
                     alarm_triggered,
-                    best_score,
-                    has_face,
+                    trigger_reason or "none",
+                    consecutive_detection_count,
+                    sum(1 for h_flag in recent_yolo_hits if h_flag),
+                    cfg.debounce_window_size,
+                    active_conf_threshold,
+                    has_face_or_hand,
                 )
 
             if alarm_triggered:
@@ -1913,13 +2025,18 @@ def main(
                     on_saved=lambda saved_p, eid=current_cig_event_id: mqtt_client.upload_evidence_async(saved_p, eid),
                 )
                 logger.warning(
+                    "[ALARM_TRIGGER] reason=%s yolo_conf=%.2f consecutive_hits=%d smoke_sensor=%s | "
                     "SIGARA DOGRULANDI (guven=%%%.0f)! +5 saniyelik kanit videosu kaydediliyor...",
+                    trigger_reason or "cigarette_detected",
+                    best_score,
+                    consecutive_detection_count,
+                    live_sensor_snap.smoke_detected,
                     best_score * 100.0,
                 )
                 feedback.trigger_violation_alert()
                 mqtt_client.publish_alert(
                     event_id=current_cig_event_id,
-                    reason="cigarette_detected",
+                    reason=trigger_reason or "cigarette_detected",
                     confidence=best_score,
                     sensors=_build_sensor_dict(),
                 )

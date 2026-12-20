@@ -122,11 +122,24 @@ class PuffGuardConfig:
     ai_frame_skip: int = 3       # Run MediaPipe FaceMesh + Hands every 3rd frame (~6 Hz at 18 FPS)
     yolo_frame_skip: int = 3     # Run YOLOv8 every 3rd frame (frame_counter % 3 == 0); preserve last result in between
     yolo_input_size: int = 320
-    yolo_confidence: float = 0.38        # Worker floor (allows hand+mouth corroborated detections)
-    min_yolo_conf: float = 0.45          # Direct standalone YOLOv8 trigger threshold (works even on NO_FACE)
-    hand_mouth_conf_boost: float = 0.08  # Optional confidence bonus when face + hand-near-mouth corroborates YOLO
+    yolo_confidence: float = 0.52         # Worker floor (matches face/hand context threshold)
+    min_yolo_conf: float = 0.62           # Base cigarette/smoke confidence threshold
+    context_yolo_conf: float = 0.52       # Lowered threshold when face or hand is present
+    no_context_yolo_conf: float = 0.72    # Strict threshold when neither face nor hand is detected
     yolo_buffer_window_sec: float = 3.0
-    allowed_classes: tuple[str, ...] = ("cigarette", "smoke", "vape", "e-cigarette")
+    allowed_classes: tuple[str, ...] = ("cigarette", "smoke")
+
+    # Bounding-box geometry filters (reject tiny noise specks & non-cigarette background shapes)
+    min_box_area_px: int = 250
+    max_cigarette_area_ratio: float = 0.25
+    min_cigarette_aspect_ratio: float = 1.20
+    max_cigarette_aspect_ratio: float = 10.0
+
+    # Temporal debounce (never trigger on a single frame)
+    debounce_window_size: int = 5         # Sliding window of last 5 YOLO inferences
+    debounce_min_hits: int = 3            # Require >= 3 consecutive hits in face/mouth ROI
+    hand_mouth_min_consecutive: int = 2   # Require >= 2 consecutive hits when hand+mouth corroborated
+    no_context_min_consecutive: int = 5   # Fallback only if MediaPipe is completely disabled
 
     # Model priority order (NCNN dir -> ONNX -> PyTorch fallback)
     model_candidates: tuple[str, ...] = (
@@ -150,7 +163,7 @@ class PuffGuardConfig:
     log_backup_count: int = LOG_BACKUP_COUNT
 
     # Smoking confirmation & cooldown
-    # Counts REAL consecutive positive YOLOv8 inferences (>= min_yolo_conf), never empty/stale frames
+    # Counts REAL consecutive positive YOLOv8 inferences (2-3 hits in face region; never 1-frame glitch)
     required_consecutive_frames: int = 3
     detection_stale_timeout_sec: float = 1.5
     cigarette_cooldown_sec: float = 900.0      # 15 minutes
