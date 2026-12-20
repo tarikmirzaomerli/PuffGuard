@@ -54,3 +54,15 @@ yolov8*.pt
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Runtime evidence & test logs
+dashboard/evidence/
+dashboard/llm_test_logs.json
+cigarettes-foto/
+*.mp4
+
+# Runtime evidence & test logs
+dashboard/evidence/
+dashboard/llm_test_logs.json
+cigarettes-foto/
+*.mp4
