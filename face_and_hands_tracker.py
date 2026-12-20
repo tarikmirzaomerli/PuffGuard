@@ -25,6 +25,7 @@ import multiprocessing as mproc
 import queue
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -334,6 +335,51 @@ def cleanup_old_recordings(
     return deleted_count
 
 
+_local_ffmpeg_semaphore = threading.Semaphore(1)
+
+
+def _transcode_local_mp4_to_h264(video_path: Path) -> None:
+    """Optionally transcode saved MP4 to H.264 on 1 low-priority CPU thread (never blocks camera loop)."""
+    if not shutil.which("ffmpeg") or not video_path.is_file():
+        return
+    tmp_h264 = video_path.with_name(f"{video_path.stem}_h264{video_path.suffix}")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-threads", "1",
+        "-i", str(video_path),
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-threads", "1",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(tmp_h264),
+    ]
+    if IS_LINUX and shutil.which("nice"):
+        cmd = ["nice", "-n", "15", *cmd]
+
+    with _local_ffmpeg_semaphore:
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+            if res.returncode == 0 and tmp_h264.exists() and tmp_h264.stat().st_size > 0:
+                tmp_h264.replace(video_path)
+                logger.info("Yerel kanit videosu H.264 formatina donusturuldu (1 thread): %s", video_path.name)
+            elif tmp_h264.exists():
+                tmp_h264.unlink()
+        except Exception as exc:
+            logger.debug("Yerel FFmpeg donusturme atlandi (%s): %s", video_path.name, exc)
+            if tmp_h264.exists():
+                try:
+                    tmp_h264.unlink()
+                except Exception:
+                    pass
+
+
 class AsyncEvidenceVideoWriter:
     """Non-blocking background MP4 writer fed via bounded `queue.Queue`.
 
@@ -458,6 +504,7 @@ class AsyncEvidenceVideoWriter:
             if out is not None:
                 out.release()
             if saved_ok:
+                _transcode_local_mp4_to_h264(self.video_path)
                 if self._on_saved is not None:
                     try:
                         self._on_saved(self.video_path)
@@ -1144,27 +1191,47 @@ def update_cigarette_detection_state(
     min_yolo_conf: float,
     required_consecutive_detections: int,
     stale_timeout_sec: float,
+    hand_mouth_active: bool = False,
+    hand_mouth_boost: float = 0.08,
 ) -> tuple[list[tuple[int, int, int, int, str, float]], float, int, float, bool]:
-    """Update smoking confirmation state strictly from real YOLOv8 detections.
+    """Update smoking confirmation state from real YOLOv8 detections (works with or without face).
 
     Invariants:
-    - Hand-near-mouth proximity alone (`is_yolo_active=True`) NEVER increments
-      `consecutive_detection_count` and NEVER confirms smoking.
-    - Only fresh YOLOv8 outputs containing at least one target detection with
-      `conf >= min_yolo_conf` increment the confirmation counter.
-    - `is_cig_confirmed` is strictly False unless `best_score >= min_yolo_conf`,
-      `detected_objects` is non-empty, and `consecutive_detection_count >= required`.
+    - Hand-near-mouth proximity alone (raw YOLO conf == 0) NEVER confirms smoking.
+    - A standalone high-confidence YOLOv8 detection (`raw_conf >= min_yolo_conf`, e.g. 0.45)
+      confirms directly even when `NO_FACE` (no face/hand lock).
+    - When `hand_mouth_active` is True, a real YOLOv8 detection receives `+hand_mouth_boost`
+      corroboration and confirms after `required_consecutive_detections` consecutive hits.
+    - Intermediate frames without a fresh YOLO result preserve the last detection without
+      inflating `consecutive_detection_count`.
     """
     if is_camera_obstructed or not is_yolo_active:
         return [], 0.0, 0, last_seen_time, False
 
+    direct_standalone_hit = False
     if fresh_yolo_result is not None:
-        valid_detections = [box for box in fresh_yolo_result if float(box[5]) >= min_yolo_conf]
+        boost = hand_mouth_boost if hand_mouth_active else 0.0
+        valid_detections: list[tuple[int, int, int, int, str, float]] = []
+        raw_best = 0.0
+        eff_best = 0.0
+
+        for box in fresh_yolo_result:
+            raw_conf = float(box[5])
+            eff_conf = min(1.0, raw_conf + boost)
+            if eff_conf >= min_yolo_conf:
+                valid_detections.append(box)
+                if raw_conf > raw_best:
+                    raw_best = raw_conf
+                if eff_conf > eff_best:
+                    eff_best = eff_conf
+
         if valid_detections:
             detected_objects = valid_detections
-            best_score = max(float(box[5]) for box in valid_detections)
+            best_score = eff_best
             last_seen_time = current_time
             consecutive_detection_count += 1
+            if raw_best >= min_yolo_conf:
+                direct_standalone_hit = True
         else:
             detected_objects = []
             best_score = 0.0
@@ -1174,12 +1241,19 @@ def update_cigarette_detection_state(
         best_score = 0.0
         consecutive_detection_count = 0
 
+    has_strong_standalone = bool(detected_objects) and any(
+        float(box[5]) >= min_yolo_conf for box in detected_objects
+    )
     is_cig_confirmed = (
         is_yolo_active
         and not is_camera_obstructed
         and bool(detected_objects)
         and best_score >= min_yolo_conf
-        and consecutive_detection_count >= required_consecutive_detections
+        and (
+            direct_standalone_hit
+            or has_strong_standalone
+            or consecutive_detection_count >= required_consecutive_detections
+        )
     )
     return detected_objects, best_score, consecutive_detection_count, last_seen_time, is_cig_confirmed
 
@@ -1307,7 +1381,8 @@ def main(
     worker_proc: Optional[Any] = None
 
     if candidate_strs:
-        effective_yolo_conf = max(cfg.yolo_confidence, cfg.min_yolo_conf)
+        # Worker uses lower yolo_confidence floor so hand-mouth corroboration boost can evaluate borderline hits
+        effective_yolo_conf = min(cfg.yolo_confidence, cfg.min_yolo_conf)
         worker_proc = mp_ctx.Process(
             target=yolo_multiprocess_worker,
             args=(
@@ -1703,74 +1778,80 @@ def main(
             else:
                 sleep_start_time = None
 
-            # --- 6. TETIKLEMELI MULTIPROCESSING YOLO HABERLESMESI (+ YOLOv8-ONLY FALLBACK) ---
-            is_yolo_active = False
+            # --- 6. SUREKLI AKTIF MULTIPROCESSING YOLO (NO_FACE KILIDI YOK, 3 KAREDE 1 CIKARIM) ---
+            is_yolo_active = not is_camera_obstructed
+            hand_mouth_active = False
             roi_rect: Optional[tuple[int, int, int, int]] = None
             remaining_buf = 0.0
             fresh_yolo_result: Optional[list[tuple[int, int, int, int, str, float]]] = None
 
-            if not is_camera_obstructed:
-                if mp_tracker.enabled:
-                    if lip_center is not None:
-                        roi_size = max(150, int(eye_distance * 2.2))
-                        half_sz = roi_size // 2
+            if is_yolo_active:
+                # Yuz + el-agiz varsa ek dogrulama ve yakinlastirilmis agiz ROI'si kullan;
+                # yuz yoksa (NO_FACE) veya el agizda degilse tam karede YOLO'yu surekli calistir.
+                if mp_tracker.enabled and lip_center is not None:
+                    roi_size = max(150, int(eye_distance * 2.2))
+                    half_sz = roi_size // 2
 
-                        rx1 = max(0, lip_center[0] - half_sz)
-                        ry1 = max(0, lip_center[1] - half_sz)
-                        rx2 = min(w, rx1 + roi_size)
-                        ry2 = min(h, ry1 + roi_size)
+                    rx1 = max(0, lip_center[0] - half_sz)
+                    ry1 = max(0, lip_center[1] - half_sz)
+                    rx2 = min(w, rx1 + roi_size)
+                    ry2 = min(h, ry1 + roi_size)
 
-                        if rx2 - rx1 < roi_size and rx1 > 0:
-                            rx1 = max(0, rx2 - roi_size)
-                        if ry2 - ry1 < roi_size and ry1 > 0:
-                            ry1 = max(0, ry2 - roi_size)
+                    if rx2 - rx1 < roi_size and rx1 > 0:
+                        rx1 = max(0, rx2 - roi_size)
+                    if ry2 - ry1 < roi_size and ry1 > 0:
+                        ry1 = max(0, ry2 - roi_size)
 
-                        roi_rect = (rx1, ry1, rx2, ry2)
+                    if hand_pos is not None:
+                        hand_dist = calculate_distance(hand_pos, lip_center)
+                        if hand_dist <= (roi_size * 1.25):
+                            last_hand_near_mouth_time = current_time
 
-                        if hand_pos is not None:
-                            hand_dist = calculate_distance(hand_pos, lip_center)
-                            if hand_dist <= (roi_size * 1.25):
-                                last_hand_near_mouth_time = current_time
-
-                        remaining_buf = max(0.0, cfg.yolo_buffer_window_sec - (current_time - last_hand_near_mouth_time))
-                        is_yolo_active = remaining_buf > 0.0
+                    remaining_buf = max(0.0, cfg.yolo_buffer_window_sec - (current_time - last_hand_near_mouth_time))
+                    hand_mouth_active = remaining_buf > 0.0
+                    roi_rect = (rx1, ry1, rx2, ry2) if hand_mouth_active else (0, 0, w, h)
                 else:
-                    # Graceful fallback: MediaPipe disabled -> run YOLOv8 directly on full frame
                     roi_rect = (0, 0, w, h)
-                    is_yolo_active = True
 
-                if is_yolo_active and roi_rect is not None and worker_proc is not None and worker_proc.is_alive():
-                    yolo_dispatch_counter += 1
-                    effective_yolo_skip = max(cfg.yolo_frame_skip, 3) if recording_post_event else cfg.yolo_frame_skip
-                    if yolo_dispatch_counter % effective_yolo_skip == 0 and yolo_in_queue.empty():
-                        rx1, ry1, rx2, ry2 = roi_rect
-                        roi_crop = frame[ry1:ry2, rx1:rx2]
-                        cw = rx2 - rx1
-                        ch = ry2 - ry1
-                        if roi_crop.size > 0:
-                            try:
-                                yolo_in_queue.put_nowait((roi_crop.copy(), cw, ch, rx1, ry1))
-                            except queue.Full:
-                                pass
-                else:
-                    yolo_dispatch_counter = 0
+                # YOLOv8 cikarimini her 3 karede 1 calistir (frame_counter % 3 == 0); ara karelerde son sonucu koru
+                effective_yolo_skip = max(cfg.yolo_frame_skip, 3)
+                if (
+                    roi_rect is not None
+                    and worker_proc is not None
+                    and worker_proc.is_alive()
+                    and (frame_counter % effective_yolo_skip == 0)
+                    and yolo_in_queue.empty()
+                ):
+                    rx1, ry1, rx2, ry2 = roi_rect
+                    roi_crop = frame[ry1:ry2, rx1:rx2]
+                    cw = rx2 - rx1
+                    ch = ry2 - ry1
+                    if roi_crop.size > 0:
+                        try:
+                            yolo_in_queue.put_nowait((roi_crop.copy(), cw, ch, rx1, ry1))
+                        except queue.Full:
+                            pass
 
                 # Non-blocking read of fresh YOLO worker output
                 try:
                     fresh_yolo_result = yolo_out_queue.get_nowait()
                 except queue.Empty:
                     pass
-
-            if is_camera_obstructed or not is_yolo_active:
-                # Drain any stale queued YOLO output once trigger ends or camera is blocked
+            else:
+                # Drain any stale queued YOLO output when camera is blocked
                 try:
                     while True:
                         yolo_out_queue.get_nowait()
                 except queue.Empty:
                     pass
 
-            # --- 7. SIGARA DOGRULAMA VE 15 DK COOLDOWN (SADECE GERCEK YOLO TESPITI ILE) ---
-            min_yolo_conf = max(cfg.yolo_confidence, cfg.min_yolo_conf)
+            # --- 7. SIGARA DOGRULAMA VE 15 DK COOLDOWN (YUZSUZ DE DOGRUDAN TETIKLER) ---
+            min_yolo_conf = cfg.min_yolo_conf
+            raw_yolo_conf = (
+                max((float(box[5]) for box in fresh_yolo_result), default=0.0)
+                if fresh_yolo_result
+                else 0.0
+            )
             (
                 detected_objects,
                 best_score,
@@ -1789,12 +1870,28 @@ def main(
                 min_yolo_conf=min_yolo_conf,
                 required_consecutive_detections=cfg.required_consecutive_frames,
                 stale_timeout_sec=cfg.detection_stale_timeout_sec,
+                hand_mouth_active=hand_mouth_active,
+                hand_mouth_boost=cfg.hand_mouth_conf_boost,
             )
 
             cig_cooldown_remaining = max(0.0, cfg.cigarette_cooldown_sec - (current_time - last_cigarette_notification_time))
             in_cig_cooldown = (current_time - last_cigarette_notification_time) < cfg.cigarette_cooldown_sec
 
-            if is_cig_confirmed and best_score >= min_yolo_conf and not in_cig_cooldown and not recording_post_event:
+            alarm_triggered = bool(
+                is_cig_confirmed and best_score >= min_yolo_conf and not in_cig_cooldown and not recording_post_event
+            )
+            if raw_yolo_conf > 0.0 or alarm_triggered:
+                logger.info(
+                    "[TESPIT] yolo_conf=%.2f hand_mouth=%s smoke=%s alarm_triggered=%s (effective_conf=%.2f, face=%s)",
+                    raw_yolo_conf,
+                    hand_mouth_active,
+                    live_sensor_snap.smoke_detected,
+                    alarm_triggered,
+                    best_score,
+                    has_face,
+                )
+
+            if alarm_triggered:
                 recording_post_event = True
                 post_event_counter = 0
                 event_timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")

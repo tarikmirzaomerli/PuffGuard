@@ -120,12 +120,13 @@ class PuffGuardConfig:
 
     # Frame skipping & AI cadence
     ai_frame_skip: int = 3       # Run MediaPipe FaceMesh + Hands every 3rd frame (~6 Hz at 18 FPS)
-    yolo_frame_skip: int = 2     # Throttle YOLO dispatch while mouth-trigger is active
+    yolo_frame_skip: int = 3     # Run YOLOv8 every 3rd frame (frame_counter % 3 == 0); preserve last result in between
     yolo_input_size: int = 320
-    yolo_confidence: float = 0.50
-    min_yolo_conf: float = 0.50  # Hard minimum YOLOv8 confidence required to confirm smoking
+    yolo_confidence: float = 0.38        # Worker floor (allows hand+mouth corroborated detections)
+    min_yolo_conf: float = 0.45          # Direct standalone YOLOv8 trigger threshold (works even on NO_FACE)
+    hand_mouth_conf_boost: float = 0.08  # Optional confidence bonus when face + hand-near-mouth corroborates YOLO
     yolo_buffer_window_sec: float = 3.0
-    allowed_classes: tuple[str, ...] = ("cigarette", "vape", "e-cigarette")
+    allowed_classes: tuple[str, ...] = ("cigarette", "smoke", "vape", "e-cigarette")
 
     # Model priority order (NCNN dir -> ONNX -> PyTorch fallback)
     model_candidates: tuple[str, ...] = (
