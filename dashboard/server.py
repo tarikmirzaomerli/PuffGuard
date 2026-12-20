@@ -13,14 +13,15 @@ Features:
 """
 
 from __future__ import annotations
-import subprocess
 
+import asyncio
 import base64
 import json
 import logging
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -28,15 +29,15 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, AsyncGenerator, Optional
 
 # Ensure project root is importable when executed as `python dashboard/server.py`
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -44,6 +45,8 @@ from config import (
     DASHBOARD_DIR,
     DASHBOARD_EVIDENCE_DIR,
     DASHBOARD_PORT,
+    LIVE_FRAME_PATH,
+    LIVE_STREAM_MAX_FPS,
     MQTT_BROKER_HOST,
     MQTT_BROKER_PORT,
     MQTT_TOPIC_PREFIX,
@@ -262,8 +265,11 @@ class DashboardHub:
 
     def _broadcast_url_loop(self) -> None:
         while not self._stop_event.is_set():
-            if self._mqtt_client is not None:
-                self._publish_dashboard_url()
+            try:
+                if self._mqtt_client is not None:
+                    self._publish_dashboard_url()
+            except Exception as exc:
+                logger.debug("URL yayin dongusu hatasi: %s", exc)
             self._stop_event.wait(5.0)
 
     def _on_message(self, _client: Any, _userdata: Any, msg: Any) -> None:
@@ -326,12 +332,19 @@ class DashboardHub:
         return event_obj
 
     def _run_llm_for_event(self, event_id: str, event_snapshot: dict[str, Any]) -> None:
-        result = self.llm.explain_violation_and_draft_alert(event_snapshot)
-        with self._lock:
-            ev = self._events_by_id.get(event_id)
-            if ev is not None:
-                ev["llm_analysis"] = result["analysis"]
-                ev["llm_used_fallback"] = result["used_fallback"]
+        try:
+            result = self.llm.explain_violation_and_draft_alert(event_snapshot)
+            with self._lock:
+                ev = self._events_by_id.get(event_id)
+                if ev is not None:
+                    ev["llm_analysis"] = result["analysis"]
+                    ev["llm_used_fallback"] = result["used_fallback"]
+        except Exception as exc:
+            logger.warning("Olay LLM analizi basarisiz (%s): %s", event_id, exc)
+            with self._lock:
+                ev = self._events_by_id.get(event_id)
+                if ev is not None:
+                    ev["llm_analysis"] = "LLM analizi gecici olarak kullanilamiyor."
 
     def _transcode_to_h264_worker(self, dest_path: Path) -> None:
         """Transcode MP4 to browser-compatible H.264 on 1 low-priority CPU thread."""
@@ -475,30 +488,144 @@ class DashboardHub:
 hub = DashboardHub()
 
 
+def read_live_frame_bytes(live_path: Path = LIVE_FRAME_PATH) -> Optional[bytes]:
+    """Safely read atomically written live preview JPEG without opening hardware camera."""
+    try:
+        if not live_path.is_file():
+            return None
+        data = live_path.read_bytes()
+        # Basic JPEG SOI/EOI sanity check
+        if len(data) < 64 or not data.startswith(b"\xff\xd8"):
+            return None
+        return data
+    except (FileNotFoundError, PermissionError, OSError):
+        return None
+    except Exception as exc:
+        logger.debug("Canli kare okuma hatasi (%s): %s", live_path, exc)
+        return None
+
+
+async def mjpeg_frame_generator(
+    live_path: Path = LIVE_FRAME_PATH,
+    max_fps: float = LIVE_STREAM_MAX_FPS,
+) -> AsyncGenerator[bytes, None]:
+    """Fault-tolerant MJPEG stream generator reading from shared `/dev/shm` JPEG file."""
+    interval = 1.0 / max(1.0, float(max_fps))
+    last_good_frame: Optional[bytes] = None
+    try:
+        while True:
+            try:
+                frame_bytes = read_live_frame_bytes(live_path)
+                if frame_bytes is not None:
+                    last_good_frame = frame_bytes
+
+                if last_good_frame is not None:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Content-Length: " + str(len(last_good_frame)).encode("ascii") + b"\r\n\r\n"
+                        + last_good_frame
+                        + b"\r\n"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("MJPEG kare uretim hatasi (akis devam ediyor): %s", exc)
+
+            await asyncio.sleep(interval)
+    except asyncio.CancelledError:
+        return
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    hub.start()
+    try:
+        hub.start()
+    except Exception as exc:
+        logger.warning("Dashboard baslatma hatasi (servis yine de ayakta): %s", exc)
     try:
         yield
     finally:
-        hub.stop()
+        try:
+            hub.stop()
+        except Exception as exc:
+            logger.debug("Dashboard kapatma hatasi: %s", exc)
 
 
 app = FastAPI(title="PuffGuard IoT Dashboard", version="2.0.0", lifespan=lifespan)
 
+
+@app.exception_handler(Exception)
+async def global_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("Yakalanmayan sunucu hatasi (servis cokmeden devam ediyor): %s", exc)
+    return JSONResponse(status_code=500, content={"ok": False, "detail": "Gecici sunucu hatasi."})
+
+
 # Serve MP4 evidence videos for HTML5 <video controls>
-DASHBOARD_EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-app.mount("/evidence", StaticFiles(directory=str(DASHBOARD_EVIDENCE_DIR)), name="evidence")
+try:
+    DASHBOARD_EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    app.mount("/evidence", StaticFiles(directory=str(DASHBOARD_EVIDENCE_DIR)), name="evidence")
+except Exception as exc:
+    logger.warning("Kanit klasoru baglanamadi: %s", exc)
 
 
 @app.get("/")
-async def serve_dashboard() -> FileResponse:
-    return FileResponse(DASHBOARD_DIR / "index.html")
+async def serve_dashboard() -> Response:
+    try:
+        index_path = DASHBOARD_DIR / "index.html"
+        if not index_path.is_file():
+            return JSONResponse(status_code=404, content={"ok": False, "detail": "index.html bulunamadi."})
+        return FileResponse(index_path)
+    except Exception as exc:
+        logger.warning("Ana sayfa sunum hatasi: %s", exc)
+        return JSONResponse(status_code=500, content={"ok": False, "detail": str(exc)})
+
+
+@app.get("/video_feed")
+async def video_feed() -> StreamingResponse:
+    """Serve live MJPEG stream from shared JPEG file (never opens cv2.VideoCapture)."""
+    return StreamingResponse(
+        mjpeg_frame_generator(LIVE_FRAME_PATH, LIVE_STREAM_MAX_FPS),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/api/live_frame")
+async def api_live_frame() -> Response:
+    """Return latest single live JPEG frame or 503 if camera stream has not written yet."""
+    try:
+        frame_bytes = read_live_frame_bytes(LIVE_FRAME_PATH)
+        if frame_bytes is None:
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "detail": "Canli kamera karesi henuz hazir degil."},
+            )
+        return Response(
+            content=frame_bytes,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+    except Exception as exc:
+        logger.warning("Canli kare endpoint hatasi: %s", exc)
+        return JSONResponse(status_code=503, content={"ok": False, "detail": str(exc)})
 
 
 @app.get("/api/state")
 async def api_state() -> dict[str, Any]:
-    return hub.get_state_snapshot()
+    try:
+        state = hub.get_state_snapshot()
+        state["live_feed_available"] = read_live_frame_bytes(LIVE_FRAME_PATH) is not None
+        return state
+    except Exception as exc:
+        logger.warning("/api/state hatasi: %s", exc)
+        return {
+            "device_online": False,
+            "mqtt_connected": False,
+            "live_feed_available": False,
+            "events": [],
+            "error": str(exc),
+        }
 
 
 @app.post("/api/upload_evidence")
@@ -506,42 +633,62 @@ async def api_upload_evidence(
     event_id: str = Form(...),
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Bos video dosyasi yuklenemez.")
+    try:
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Bos video dosyasi yuklenemez.")
 
-    video_url = hub.attach_evidence_video(
-        event_id=event_id.strip(),
-        filename=file.filename or f"{event_id}.mp4",
-        raw_bytes=raw_bytes,
-        transport="http",
-    )
-    return {"ok": True, "event_id": event_id, "video_url": video_url, "bytes": len(raw_bytes)}
+        video_url = hub.attach_evidence_video(
+            event_id=event_id.strip(),
+            filename=file.filename or f"{event_id}.mp4",
+            raw_bytes=raw_bytes,
+            transport="http",
+        )
+        return {"ok": True, "event_id": event_id, "video_url": video_url, "bytes": len(raw_bytes)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("/api/upload_evidence hatasi: %s", exc)
+        raise HTTPException(status_code=500, detail="Kanit videosu kaydedilemedi.")
 
 
 @app.post("/api/command")
 async def api_command(req: CommandRequest) -> dict[str, Any]:
-    return hub.send_command(req.command)
+    try:
+        return hub.send_command(req.command)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("/api/command hatasi: %s", exc)
+        raise HTTPException(status_code=500, detail="Komut gonderilemedi.")
 
 
 @app.post("/api/llm/advise")
 async def api_llm_advise() -> dict[str, Any]:
-    with hub._lock:
-        history = list(hub.telemetry_history)
-    result = hub.llm.advise_air_quality(history)
-    with hub._lock:
-        hub.latest_air_advice = result
-    return result
+    try:
+        with hub._lock:
+            history = list(hub.telemetry_history)
+        result = hub.llm.advise_air_quality(history)
+        with hub._lock:
+            hub.latest_air_advice = result
+        return result
+    except Exception as exc:
+        logger.warning("/api/llm/advise hatasi: %s", exc)
+        return {"advice": "AI tavsiyesi su anda olusturulamadi.", "used_fallback": True, "error": str(exc)}
 
 
 @app.post("/api/llm/summarize")
 async def api_llm_summarize() -> dict[str, Any]:
-    with hub._lock:
-        events = list(hub.events)
-    result = hub.llm.summarize_incident_history(events)
-    with hub._lock:
-        hub.latest_history_summary = result
-    return result
+    try:
+        with hub._lock:
+            events = list(hub.events)
+        result = hub.llm.summarize_incident_history(events)
+        with hub._lock:
+            hub.latest_history_summary = result
+        return result
+    except Exception as exc:
+        logger.warning("/api/llm/summarize hatasi: %s", exc)
+        return {"summary": "Olay ozeti su anda olusturulamadi.", "used_fallback": True, "error": str(exc)}
 
 
 if __name__ == "__main__":

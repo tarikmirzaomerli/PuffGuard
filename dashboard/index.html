@@ -287,6 +287,26 @@
       background: rgba(11, 17, 32, 0.5);
     }
 
+    .live-feed-wrap {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: #050914;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      min-height: 260px;
+      position: relative;
+    }
+
+    .live-feed-wrap img {
+      width: 100%;
+      max-width: 720px;
+      max-height: 400px;
+      object-fit: contain;
+      display: block;
+    }
+
     .empty-state {
       color: var(--muted);
       text-align: center;
@@ -361,6 +381,23 @@
       </div>
     </section>
 
+    <!-- Live MJPEG Camera Feed (reads shared /dev/shm JPEG written by main.py; zero camera conflict) -->
+    <section class="card">
+      <div class="section-title">
+        <h2>📷 Canlı Kamera Akışı (Yüz &amp; YOLOv8 Kutuları)</h2>
+        <span id="liveFeedBadge" class="badge">Akış Bekleniyor</span>
+      </div>
+      <div class="live-feed-wrap">
+        <img
+          id="liveFeedImg"
+          src="/video_feed"
+          alt="PuffGuard Canlı Kamera Akışı"
+          onerror="scheduleLiveFeedReconnect()"
+          onload="markLiveFeedOk()"
+        />
+      </div>
+    </section>
+
     <!-- AI Advisor & Executive Summary Panel -->
     <section class="card">
       <div class="section-title">
@@ -406,6 +443,29 @@
 
   <script>
     let lastEventsSignature = "";
+    let liveFeedRetryTimer = null;
+
+    function markLiveFeedOk() {
+      const b = document.getElementById("liveFeedBadge");
+      if (b) {
+        b.className = "badge online";
+        b.innerHTML = `<span class="dot"></span>Canlı Yayın Aktif`;
+      }
+    }
+
+    function scheduleLiveFeedReconnect() {
+      const b = document.getElementById("liveFeedBadge");
+      if (b) {
+        b.className = "badge";
+        b.innerHTML = `<span class="dot"></span>Kamera Karesi Bekleniyor...`;
+      }
+      if (liveFeedRetryTimer) return;
+      liveFeedRetryTimer = setTimeout(() => {
+        liveFeedRetryTimer = null;
+        const img = document.getElementById("liveFeedImg");
+        if (img) img.src = `/video_feed?t=${Date.now()}`;
+      }, 3000);
+    }
 
     function showToast(msg) {
       const el = document.getElementById("toast");

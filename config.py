@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,6 +49,19 @@ def _default_headless_mode() -> bool:
 
 # Default runtime mode: Linux -> True (headless), Windows -> False (GUI)
 HEADLESS_MODE: bool = _parse_bool_env("PUFFGUARD_HEADLESS", _default_headless_mode())
+
+
+def _default_live_frame_path() -> Path:
+    """Use RAM-backed /dev/shm on Linux/Raspberry Pi 5 (zero SD wear), temp dir on Windows."""
+    if IS_LINUX and Path("/dev/shm").is_dir():
+        return Path("/dev/shm/puffguard_live.jpg")
+    return Path(tempfile.gettempdir()) / "puffguard_live.jpg"
+
+
+# Single-camera-owner shared live preview frame (written atomically by main.py, served as MJPEG by dashboard)
+LIVE_FRAME_PATH: Path = Path(os.environ.get("PUFFGUARD_LIVE_FRAME_PATH", str(_default_live_frame_path())))
+LIVE_STREAM_MAX_FPS: float = float(os.environ.get("PUFFGUARD_LIVE_STREAM_FPS", "8.0"))
+LIVE_STREAM_JPEG_QUALITY: int = int(os.environ.get("PUFFGUARD_LIVE_JPEG_QUALITY", "60"))
 
 # SD card / disk protection (FIFO recording rotation)
 MAX_RECORDINGS_MB: int = int(os.environ.get("PUFFGUARD_MAX_RECORDINGS_MB", "1024"))
@@ -212,6 +226,11 @@ class PuffGuardConfig:
     mqtt_topic_prefix: str = MQTT_TOPIC_PREFIX
     mqtt_telemetry_interval_sec: float = MQTT_TELEMETRY_INTERVAL_SEC
     dashboard_port: int = DASHBOARD_PORT
+
+    # Shared live MJPEG frame (single camera owner: main.py writes atomically, dashboard streams)
+    live_frame_path: Path = LIVE_FRAME_PATH
+    live_stream_max_fps: float = LIVE_STREAM_MAX_FPS
+    live_stream_jpeg_quality: int = LIVE_STREAM_JPEG_QUALITY
 
     @property
     def ring_buffer_maxlen(self) -> int:

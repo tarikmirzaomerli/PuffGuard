@@ -1030,6 +1030,76 @@ def yolo_multiprocess_worker(
             pass
 
 
+def write_live_preview_frame_atomic(
+    frame: np.ndarray,
+    live_path: Path,
+    roi_rect: Optional[tuple[int, int, int, int]],
+    is_yolo_active: bool,
+    detected_objects: list[tuple[int, int, int, int, str, float]],
+    hand_pos: Optional[tuple[int, int]],
+    has_face: bool,
+    is_camera_obstructed: bool,
+    fps: int,
+    jpeg_quality: int = 60,
+    preview_width: int = 480,
+    preview_height: int = 360,
+) -> bool:
+    """Annotate a lightweight copy of the latest frame and atomically write it as JPEG.
+
+    Allows `dashboard/server.py` to stream MJPEG without ever opening `cv2.VideoCapture`.
+    On Linux/Raspberry Pi 5, `live_path` defaults to `/dev/shm/puffguard_live.jpg` (RAM tmpfs).
+    """
+    try:
+        annotated = frame.copy()
+
+        # Draw face/mouth ROI rectangle
+        if roi_rect is not None and not is_camera_obstructed:
+            rx1, ry1, rx2, ry2 = roi_rect
+            has_cig = len(detected_objects) > 0
+            box_col = (0, 0, 255) if has_cig else ((0, 255, 255) if is_yolo_active else (140, 140, 140))
+            cv2.rectangle(annotated, (rx1, ry1), (rx2, ry2), box_col, 2)
+            label = "FACE/MOUTH ROI" if has_face else "ROI"
+            cv2.putText(annotated, label, (rx1, max(15, ry1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, box_col, 1)
+
+        if hand_pos is not None:
+            cv2.circle(annotated, hand_pos, 5, (0, 255, 0), cv2.FILLED)
+
+        # Draw YOLO detections
+        for fx1, fy1, fx2, fy2, cls_name, conf in detected_objects:
+            txt = f"{str(cls_name).upper()} %{int(float(conf) * 100)}"
+            cv2.rectangle(annotated, (fx1, fy1), (fx2, fy2), (0, 0, 255), 2)
+            cv2.putText(annotated, txt, (fx1, max(16, fy1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+
+        # Compact live status bar
+        status_tag = "OBSTRUCTED" if is_camera_obstructed else ("FACE_DETECTED" if has_face else "NO_FACE")
+        status_col = (0, 0, 255) if is_camera_obstructed else ((0, 255, 0) if has_face else (0, 200, 255))
+        cv2.putText(
+            annotated,
+            f"PuffGuard LIVE | FPS:{fps} | {status_tag} | YOLO:{'ON' if is_yolo_active else 'OFF'}",
+            (10, 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            status_col,
+            1,
+        )
+
+        if annotated.shape[1] != preview_width or annotated.shape[0] != preview_height:
+            annotated = cv2.resize(annotated, (preview_width, preview_height))
+
+        ok, enc = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, max(30, min(90, int(jpeg_quality)))])
+        if not ok:
+            return False
+
+        live_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = live_path.with_suffix(".jpg.tmp")
+        tmp_path.write_bytes(enc.tobytes())
+        os.replace(str(tmp_path), str(live_path))
+        return True
+    except Exception as exc:
+        logger.debug("Canli onizleme karesi yazilamadi (%s): %s", live_path, exc)
+        return False
+
+
 def _render_gui_overlays(
     frame: np.ndarray,
     h: int,
@@ -1480,6 +1550,8 @@ def main(
     current_cig_event_id = ""
     last_mq_smoke_alert_time = 0.0
     last_gc_time = time.time()
+    last_live_frame_write_time = 0.0
+    live_frame_min_interval = 1.0 / max(1.0, float(cfg.live_stream_max_fps))
     prev_calibrated_state = sensor_manager.is_calibrated
 
     # State & cooldown timers
@@ -2042,7 +2114,22 @@ def main(
                 )
                 voice.speak_async("Sigara kullanımı tespit edildi. Kayıt alınıyor.")
 
-            # --- 8. GUI vs HEADLESS CIKTI ---
+            # --- 8. CANLI ONIZLEME KARE PAYLASIMI (ATOMIK /dev/shm JPEG) & GUI/HEADLESS ---
+            if (current_time - last_live_frame_write_time) >= live_frame_min_interval:
+                write_live_preview_frame_atomic(
+                    frame=frame,
+                    live_path=cfg.live_frame_path,
+                    roi_rect=roi_rect,
+                    is_yolo_active=is_yolo_active,
+                    detected_objects=detected_objects,
+                    hand_pos=hand_pos,
+                    has_face=has_face,
+                    is_camera_obstructed=is_camera_obstructed,
+                    fps=fps,
+                    jpeg_quality=cfg.live_stream_jpeg_quality,
+                )
+                last_live_frame_write_time = current_time
+
             if not cfg.headless_mode:
                 _render_gui_overlays(
                     frame=frame,
