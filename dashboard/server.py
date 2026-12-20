@@ -1,3 +1,4 @@
+import subprocess
 """PuffGuard PC Web Dashboard Server (FastAPI + MQTT Bridge + Hybrid Evidence Receiver).
 
 Features:
@@ -315,6 +316,26 @@ class DashboardHub:
         safe_name = _sanitize_filename(filename, fallback=f"{event_id}.mp4")
         dest_path = self.evidence_dir / safe_name
         dest_path.write_bytes(raw_bytes)
+        tmp_h264 = dest_path.with_name(f"{dest_path.stem}_h264{dest_path.suffix}")
+        try:
+            res = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", str(dest_path),
+                    "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                    str(tmp_h264),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            if res.returncode == 0 and tmp_h264.exists() and tmp_h264.stat().st_size > 0:
+                tmp_h264.replace(dest_path)
+            elif tmp_h264.exists():
+                tmp_h264.unlink()
+        except Exception:
+            if tmp_h264.exists():
+                tmp_h264.unlink()
         video_url = f"/evidence/{safe_name}"
 
         with self._lock:

@@ -20,7 +20,16 @@ from config import (
 )
 
 try:
-    from gpiozero import Buzzer, LED
+    from gpiozero import LED, PWMOutputDevice
+    class Buzzer:
+        def __init__(self, pin: int, active_high: bool = True):
+            self._pwm = PWMOutputDevice(pin, frequency=2500, initial_value=0.0)
+        def on(self):
+            self._pwm.value = 0.5
+        def off(self):
+            self._pwm.value = 0.0
+        def close(self):
+            self._pwm.close()
 except Exception:
     Buzzer = None
     LED = None

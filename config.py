@@ -72,10 +72,10 @@ DHT22_GPIO_PIN: int = int(os.environ.get("PUFFGUARD_DHT22_GPIO_PIN", "4"))
 
 # Local actuator feedback (Raspberry Pi 5 GPIO: Active-Low Buzzer + RGB LED)
 ENABLE_LOCAL_FEEDBACK: bool = _parse_bool_env("PUFFGUARD_ENABLE_LOCAL_FEEDBACK", True)
-BUZZER_PIN: int = int(os.environ.get("PUFFGUARD_BUZZER_PIN", "22"))   # Active-Low: LOW=ON, HIGH=OFF
-RGB_RED_PIN: int = int(os.environ.get("PUFFGUARD_RGB_RED_PIN", "10"))
-RGB_GREEN_PIN: int = int(os.environ.get("PUFFGUARD_RGB_GREEN_PIN", "18"))
-RGB_BLUE_PIN: int = int(os.environ.get("PUFFGUARD_RGB_BLUE_PIN", "23"))
+BUZZER_PIN: int = int(os.environ.get("PUFFGUARD_BUZZER_PIN", "25"))   # Active-Low: LOW=ON, HIGH=OFF
+RGB_RED_PIN: int = int(os.environ.get("PUFFGUARD_RGB_RED_PIN", "11"))
+RGB_GREEN_PIN: int = int(os.environ.get("PUFFGUARD_RGB_GREEN_PIN", "7"))
+RGB_BLUE_PIN: int = int(os.environ.get("PUFFGUARD_RGB_BLUE_PIN", "8"))
 
 # MQTT & Hybrid Local/Hotspot/Cloud Transport (loaded from `.env`)
 ENABLE_MQTT: bool = _parse_bool_env("PUFFGUARD_ENABLE_MQTT", True)
