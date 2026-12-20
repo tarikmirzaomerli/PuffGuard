@@ -1,4 +1,3 @@
-import subprocess
 """PuffGuard PC Web Dashboard Server (FastAPI + MQTT Bridge + Hybrid Evidence Receiver).
 
 Features:
@@ -14,6 +13,7 @@ Features:
 """
 
 from __future__ import annotations
+import subprocess
 
 import base64
 import json
