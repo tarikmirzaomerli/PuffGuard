@@ -29,7 +29,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Callable, Optional
 
 # Ensure project root is importable when executed as `python dashboard/server.py`
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -180,6 +180,19 @@ class DashboardHub:
         self._chunk_buffers: dict[str, dict[str, Any]] = {}
         self.latest_air_advice: Optional[dict[str, Any]] = None
         self.latest_history_summary: Optional[dict[str, Any]] = None
+        self._local_command_handlers: dict[str, Callable[[], None]] = {}
+
+    def register_local_command_handlers(
+        self,
+        on_silence: Optional[Callable[[], None]] = None,
+        on_recalibrate: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Bind direct in-process callbacks when Dashboard runs embedded inside main.py."""
+        with self._lock:
+            if on_silence is not None:
+                self._local_command_handlers["SILENCE"] = on_silence
+            if on_recalibrate is not None:
+                self._local_command_handlers["RECALIBRATE"] = on_recalibrate
 
     def get_dashboard_url(self) -> str:
         ip = detect_local_ipv4()
@@ -452,6 +465,18 @@ class DashboardHub:
 
         payload = {"command": cmd, "timestamp": _utc_iso_now()}
         published = False
+        executed_locally = False
+
+        # Direct in-process execution when Dashboard is embedded on Raspberry Pi 5 (works even offline)
+        with self._lock:
+            local_cb = self._local_command_handlers.get(cmd)
+        if local_cb is not None:
+            try:
+                local_cb()
+                executed_locally = True
+            except Exception as exc:
+                logger.warning("Yerel komut calistirma hatasi (%s): %s", cmd, exc)
+
         if self._mqtt_client is not None:
             try:
                 info = self._mqtt_client.publish(
@@ -463,8 +488,19 @@ class DashboardHub:
             except Exception as exc:
                 logger.warning("Komut MQTT yayin hatasi (%s): %s", cmd, exc)
 
-        logger.info("Uzaktan komut gonderildi: %s (published=%s)", cmd, published)
-        return {"ok": True, "command": cmd, "published": published, "timestamp": payload["timestamp"]}
+        logger.info(
+            "Uzaktan/yerel komut gonderildi: %s (local=%s, mqtt_published=%s)",
+            cmd,
+            executed_locally,
+            published,
+        )
+        return {
+            "ok": True,
+            "command": cmd,
+            "executed_locally": executed_locally,
+            "published": published,
+            "timestamp": payload["timestamp"],
+        }
 
     def get_state_snapshot(self) -> dict[str, Any]:
         now = time.time()
@@ -689,6 +725,62 @@ async def api_llm_summarize() -> dict[str, Any]:
     except Exception as exc:
         logger.warning("/api/llm/summarize hatasi: %s", exc)
         return {"summary": "Olay ozeti su anda olusturulamadi.", "used_fallback": True, "error": str(exc)}
+
+
+def start_embedded_dashboard(port: int = DASHBOARD_PORT) -> tuple[Optional[Any], DashboardHub]:
+    """Start FastAPI Dashboard on a background daemon thread inside main.py.
+
+    Allows Raspberry Pi 5 to launch BOTH PuffGuard and the Web Dashboard from a
+    single systemd service (`puffguard.service`) on boot without port-crash risks.
+    """
+    try:
+        import uvicorn
+    except Exception as exc:
+        logger.warning("uvicorn yuklu degil; gomulu web dashboard baslatilamadi: %s", exc)
+        return None, hub
+
+    # Check if another instance is already bound to this port so we never crash main.py
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("0.0.0.0", int(port)))
+    except OSError as exc:
+        logger.warning(
+            "Port %d zaten kullaniliyor (baska bir dashboard acik olabilir); gomulu sunucu atlandi: %s",
+            port,
+            exc,
+        )
+        return None, hub
+
+    uv_config = uvicorn.Config(
+        app,
+        host="0.0.0.0",
+        port=int(port),
+        log_level="warning",
+        access_log=False,
+    )
+    server = uvicorn.Server(uv_config)
+    # Keep SIGINT/SIGTERM handling owned by main.py
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    def _serve() -> None:
+        try:
+            server.run()
+        except Exception as exc:
+            logger.warning("Gomulu Dashboard sunucusu durdu: %s", exc)
+
+    threading.Thread(
+        target=_serve,
+        name="PuffGuardEmbeddedDashboard",
+        daemon=True,
+    ).start()
+    logger.info(
+        "Gomulu Web Dashboard baslatildi -> http://%s:%d (ve http://localhost:%d)",
+        detect_local_ipv4(),
+        port,
+        port,
+    )
+    return server, hub
 
 
 if __name__ == "__main__":

@@ -1502,6 +1502,56 @@ def main(
     )
     mqtt_client.start()
 
+    # Gomulu Web Dashboard: Pi acildiginda tek servisle hem PuffGuard hem Web arayuzu (port 8000) otomatik baslar
+    embedded_dashboard_server: Optional[Any] = None
+    embedded_dashboard_hub: Optional[Any] = None
+    if cfg.enable_embedded_dashboard:
+        try:
+            from dashboard.server import start_embedded_dashboard
+
+            embedded_dashboard_server, embedded_dashboard_hub = start_embedded_dashboard(port=cfg.dashboard_port)
+            if embedded_dashboard_hub is not None:
+                embedded_dashboard_hub.register_local_command_handlers(
+                    on_silence=feedback.silence_alarm,
+                    on_recalibrate=_handle_remote_recalibrate,
+                )
+        except Exception as exc:
+            logger.warning("Gomulu Web Dashboard baslatilamadi (PuffGuard izlemeye devam ediyor): %s", exc)
+
+    def _publish_violation_event(event_id: str, reason: str, confidence: float) -> None:
+        sensors_dict = _build_sensor_dict()
+        mqtt_client.publish_alert(
+            event_id=event_id,
+            reason=reason,
+            confidence=confidence,
+            sensors=sensors_dict,
+        )
+        if embedded_dashboard_hub is not None:
+            try:
+                embedded_dashboard_hub.ingest_alert(
+                    {
+                        "event_id": event_id,
+                        "reason": reason,
+                        "confidence": round(float(confidence), 3),
+                        "sensors": sensors_dict,
+                    }
+                )
+            except Exception:
+                pass
+
+    def _on_evidence_saved(saved_path: Path, event_id: str) -> None:
+        if embedded_dashboard_hub is not None:
+            try:
+                embedded_dashboard_hub.attach_evidence_video(
+                    event_id=event_id,
+                    filename=saved_path.name,
+                    raw_bytes=saved_path.read_bytes(),
+                    transport="local",
+                )
+            except Exception as exc:
+                logger.debug("Yerel dashboard video ekleme hatasi: %s", exc)
+        mqtt_client.upload_evidence_async(saved_path, event_id)
+
     # Resolve YOLOv8 model candidates (NCNN -> ONNX -> PT fallback)
     model_candidates = resolve_model_candidates(cfg.project_dir, cfg.model_candidates)
     candidate_strs = [str(p) for p in model_candidates]
@@ -1551,6 +1601,7 @@ def main(
     last_mq_smoke_alert_time = 0.0
     last_gc_time = time.time()
     last_live_frame_write_time = 0.0
+    last_local_telemetry_push_time = 0.0
     live_frame_min_interval = 1.0 / max(1.0, float(cfg.live_stream_max_fps))
     prev_calibrated_state = sensor_manager.is_calibrated
 
@@ -1739,11 +1790,10 @@ def main(
                 save_fps = float(fps if fps >= 8 else cfg.target_fps)
 
                 feedback.trigger_violation_alert()
-                mqtt_client.publish_alert(
+                _publish_violation_event(
                     event_id=mq_event_id,
                     reason="mq_smoke_threshold_exceeded",
                     confidence=1.0,
-                    sensors=_build_sensor_dict(),
                 )
                 save_compressed_video_async(
                     list(frame_buffer),
@@ -1753,7 +1803,7 @@ def main(
                     fps=save_fps,
                     event_name="MQ DUMAN VIDEOSU",
                     config=cfg,
-                    on_saved=lambda saved_p, eid=mq_event_id: mqtt_client.upload_evidence_async(saved_p, eid),
+                    on_saved=lambda saved_p, eid=mq_event_id: _on_evidence_saved(saved_p, eid),
                 )
                 send_alert_notification(
                     "UYARI: Gaz/Duman Eşiği Aşıldı!",
@@ -1864,11 +1914,10 @@ def main(
                             cfg,
                         )
                         feedback.trigger_violation_alert()
-                        mqtt_client.publish_alert(
+                        _publish_violation_event(
                             event_id=f"block_{now_str}",
                             reason=f"camera_obstructed:{block_reason}",
                             confidence=1.0,
-                            sensors=_build_sensor_dict(),
                         )
                         voice.speak_async("Uyarı! Kamera görüşü engellendi.")
                         last_blocked_notification_time = current_time
@@ -1900,7 +1949,7 @@ def main(
                         fps=save_fps,
                         event_name="1 DAKIKALIK UYKU VIDEOSU",
                         config=cfg,
-                        on_saved=lambda saved_p, eid=sleep_event_id: mqtt_client.upload_evidence_async(saved_p, eid),
+                        on_saved=lambda saved_p, eid=sleep_event_id: _on_evidence_saved(saved_p, eid),
                     )
                     last_saved_video_name = sleep_video_name
 
@@ -1910,11 +1959,10 @@ def main(
                         cfg,
                     )
                     feedback.trigger_violation_alert()
-                    mqtt_client.publish_alert(
+                    _publish_violation_event(
                         event_id=sleep_event_id,
                         reason="drowsiness_1min",
                         confidence=1.0,
-                        sensors=_build_sensor_dict(),
                     )
                     voice.speak_async("Lütfen uyanın! Bir dakikadır uyku halindesiniz.")
                     last_sleep_notification_time = current_time
@@ -2094,7 +2142,7 @@ def main(
                     event_name="10s SIGARA VIDEOSU",
                     pre_event_jpeg_frames=pre_frames,
                     config=cfg,
-                    on_saved=lambda saved_p, eid=current_cig_event_id: mqtt_client.upload_evidence_async(saved_p, eid),
+                    on_saved=lambda saved_p, eid=current_cig_event_id: _on_evidence_saved(saved_p, eid),
                 )
                 logger.warning(
                     "[ALARM_TRIGGER] reason=%s yolo_conf=%.2f consecutive_hits=%d smoke_sensor=%s | "
@@ -2106,15 +2154,21 @@ def main(
                     best_score * 100.0,
                 )
                 feedback.trigger_violation_alert()
-                mqtt_client.publish_alert(
+                _publish_violation_event(
                     event_id=current_cig_event_id,
                     reason=trigger_reason or "cigarette_detected",
                     confidence=best_score,
-                    sensors=_build_sensor_dict(),
                 )
                 voice.speak_async("Sigara kullanımı tespit edildi. Kayıt alınıyor.")
 
-            # --- 8. CANLI ONIZLEME KARE PAYLASIMI (ATOMIK /dev/shm JPEG) & GUI/HEADLESS ---
+            # --- 8. CANLI ONIZLEME KARE PAYLASIMI (ATOMIK /dev/shm JPEG) & YEREL DASHBOARD TELEMETRI ---
+            if embedded_dashboard_hub is not None and (current_time - last_local_telemetry_push_time) >= 2.0:
+                try:
+                    embedded_dashboard_hub.ingest_telemetry(_telemetry_provider())
+                except Exception:
+                    pass
+                last_local_telemetry_push_time = current_time
+
             if (current_time - last_live_frame_write_time) >= live_frame_min_interval:
                 write_live_preview_frame_atomic(
                     frame=frame,
@@ -2199,6 +2253,11 @@ def main(
         if active_video_writer is not None:
             try:
                 active_video_writer.finish(wait=True, timeout=3.0)
+            except Exception:
+                pass
+        if embedded_dashboard_server is not None:
+            try:
+                embedded_dashboard_server.should_exit = True
             except Exception:
                 pass
         mqtt_client.stop()

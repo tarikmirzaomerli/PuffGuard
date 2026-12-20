@@ -106,7 +106,7 @@ python main.py --headless
 
 ## 7. `systemd` Servis Yönetimi (`puffguard.service`)
 
-NCNN YOLOv8, MediaPipe, ADS1115 sensör akışı, yerel GPIO geri bildirimi (RGB LED + 2500 Hz PWM buzzer) ve MQTT istemcisi aynı `puffguard.service` birimi altında çalışır.
+NCNN YOLOv8, MediaPipe, ADS1115 sensör akışı, yerel GPIO geri bildirimi (RGB LED + 2000 Hz PWM buzzer), MQTT istemcisi **ve gömülü FastAPI Web Dashboard (`http://<PI_IP>:8000`)** aynı `puffguard.service` birimi altında otomatik başlar. Raspberry Pi'ye güç verildiğinde ayrı bir dashboard servisi kurmadan hem izleme hem web arayüzü ayağa kalkar.
 
 `/etc/systemd/system/puffguard.service` dosyasını oluşturun (`User` ve `WorkingDirectory` değerlerini kendi kullanıcınıza göre güncelleyin):
 

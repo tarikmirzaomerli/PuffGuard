@@ -99,7 +99,8 @@ MQTT_BROKER_PORT: int = int(os.environ.get("MQTT_BROKER_PORT", "1883"))
 MQTT_TOPIC_PREFIX: str = os.environ.get("MQTT_TOPIC_PREFIX", "puffguard/tarikmirza_cabin01").rstrip("/")
 MQTT_TELEMETRY_INTERVAL_SEC: float = float(os.environ.get("PUFFGUARD_MQTT_TELEMETRY_SEC", "3.0"))
 
-# PC Dashboard & LLM Configuration (loaded strictly from `.env`)
+# PC / Embedded Pi Web Dashboard & LLM Configuration (loaded strictly from `.env`)
+ENABLE_EMBEDDED_DASHBOARD: bool = _parse_bool_env("PUFFGUARD_ENABLE_DASHBOARD", True)
 DASHBOARD_PORT: int = int(os.environ.get("DASHBOARD_PORT", "8000"))
 LLM_PROVIDER: str = os.environ.get("LLM_PROVIDER", "gemini").strip().lower()
 LLM_API_KEY: str = os.environ.get("LLM_API_KEY", "").strip()
@@ -225,6 +226,7 @@ class PuffGuardConfig:
     mqtt_broker_port: int = MQTT_BROKER_PORT
     mqtt_topic_prefix: str = MQTT_TOPIC_PREFIX
     mqtt_telemetry_interval_sec: float = MQTT_TELEMETRY_INTERVAL_SEC
+    enable_embedded_dashboard: bool = ENABLE_EMBEDDED_DASHBOARD
     dashboard_port: int = DASHBOARD_PORT
 
     # Shared live MJPEG frame (single camera owner: main.py writes atomically, dashboard streams)

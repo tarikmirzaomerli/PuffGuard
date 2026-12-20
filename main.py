@@ -53,6 +53,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Force passive MockSensorManager instead of hardware sensors.",
     )
+    parser.add_argument(
+        "--no-dashboard",
+        action="store_true",
+        help="Disable embedded Web Dashboard server on port 8000.",
+    )
     return parser.parse_args()
 
 
@@ -78,6 +83,8 @@ if __name__ == "__main__":
         cfg.enable_hardware_sensors = True
     elif args.disable_sensors:
         cfg.enable_hardware_sensors = False
+    if args.no_dashboard:
+        cfg.enable_embedded_dashboard = False
 
     feedback = HardwareFeedback(
         enabled=cfg.enable_local_feedback,
