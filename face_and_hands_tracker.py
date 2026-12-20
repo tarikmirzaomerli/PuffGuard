@@ -1078,7 +1078,10 @@ def update_cigarette_detection_state(
     return detected_objects, best_score, consecutive_detection_count, last_seen_time, is_cig_confirmed
 
 
-def main(config: Optional[PuffGuardConfig] = None) -> None:
+def main(
+    config: Optional[PuffGuardConfig] = None,
+    feedback: Optional[HardwareFeedbackController] = None,
+) -> None:
     """Run the PuffGuard monitoring loop."""
     cfg = config or PuffGuardConfig()
     configure_logging(
@@ -1120,14 +1123,16 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
 
     # Safe TTS, local GPIO feedback, modular hardware sensors & MQTT edge client
     voice = SafeVoiceNotifier(enabled=cfg.enable_tts, rate=cfg.tts_rate)
-    feedback = HardwareFeedbackController(
-        enabled=cfg.enable_local_feedback,
-        buzzer_pin=cfg.buzzer_pin,
-        red_pin=cfg.rgb_red_pin,
-        green_pin=cfg.rgb_green_pin,
-        blue_pin=cfg.rgb_blue_pin,
-        play_startup_beep=True,
-    )
+    if feedback is None:
+        feedback = HardwareFeedbackController(
+            enabled=cfg.enable_local_feedback,
+            buzzer_pin=cfg.buzzer_pin,
+            red_pin=cfg.rgb_red_pin,
+            green_pin=cfg.rgb_green_pin,
+            blue_pin=cfg.rgb_blue_pin,
+            buzzer_frequency=cfg.buzzer_pwm_frequency,
+            play_startup_beep=True,
+        )
     sensor_manager = create_sensor_manager(
         enable_hardware=cfg.enable_hardware_sensors,
         poll_interval_sec=cfg.sensor_poll_interval_sec,
@@ -1142,10 +1147,8 @@ def main(config: Optional[PuffGuardConfig] = None) -> None:
     )
     sensor_manager.start()
 
-    if sensor_manager.is_enabled and not sensor_manager.is_calibrated:
-        feedback.set_calibrating()
-    else:
-        feedback.set_normal()
+    # Sistem hazir oldugunda baslangic durumunu aktif olarak CLEAN (sabit Yesil LED) yap
+    feedback.set_clean()
 
     def _build_sensor_dict() -> dict[str, Any]:
         snap = sensor_manager.get_latest()

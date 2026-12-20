@@ -7,6 +7,7 @@ import multiprocessing as mproc
 
 from config import PuffGuardConfig
 from face_and_hands_tracker import main
+from hardware_feedback import HardwareFeedback
 
 
 def parse_args() -> argparse.Namespace:
@@ -78,4 +79,15 @@ if __name__ == "__main__":
     elif args.disable_sensors:
         cfg.enable_hardware_sensors = False
 
-    main(cfg)
+    feedback = HardwareFeedback(
+        enabled=cfg.enable_local_feedback,
+        buzzer_pin=cfg.buzzer_pin,
+        red_pin=cfg.rgb_red_pin,
+        green_pin=cfg.rgb_green_pin,
+        blue_pin=cfg.rgb_blue_pin,
+        buzzer_frequency=cfg.buzzer_pwm_frequency,
+        play_startup_beep=True,
+    )
+    feedback.set_clean()
+
+    main(cfg, feedback=feedback)

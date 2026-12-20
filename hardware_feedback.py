@@ -1,7 +1,8 @@
 """Local GPIO actuator feedback for PuffGuard on Raspberry Pi 5.
 
-Controls an Active-Low Buzzer (BCM GPIO 22) and RGB LEDs (R=10, G=18, B=23)
-using `gpiozero`. Strictly rule-based (LLM never directly drives actuators).
+Controls a Passive PWM Buzzer (BCM GPIO 25, 2000 Hz via `PWMOutputDevice`) and
+Common-Cathode RGB LEDs (R=11, G=7, B=8, `active_high=True`) using `gpiozero`.
+Strictly rule-based (LLM never directly drives actuators).
 Falls back silently to no-op mode when running on Windows or systems without GPIO.
 """
 
@@ -9,10 +10,12 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Optional
 
 from config import (
     BUZZER_PIN,
+    BUZZER_PWM_FREQUENCY,
     ENABLE_LOCAL_FEEDBACK,
     RGB_BLUE_PIN,
     RGB_GREEN_PIN,
@@ -20,16 +23,18 @@ from config import (
 )
 
 try:
-    from gpiozero import Buzzer, LED
+    from gpiozero import LED, PWMOutputDevice
 except Exception:
-    Buzzer = None
     LED = None
+    PWMOutputDevice = None
 
 logger = logging.getLogger("puffguard.hardware_feedback")
 
 
 class HardwareFeedbackController:
-    """Thread-safe, rule-based local feedback controller for RGB LED and Active-Low Buzzer."""
+    """Thread-safe, rule-based local feedback controller for RGB LED and Passive PWM Buzzer."""
+
+    BUZZER_DUTY_CYCLE = 0.5
 
     def __init__(
         self,
@@ -38,6 +43,7 @@ class HardwareFeedbackController:
         red_pin: int = RGB_RED_PIN,
         green_pin: int = RGB_GREEN_PIN,
         blue_pin: int = RGB_BLUE_PIN,
+        buzzer_frequency: int = BUZZER_PWM_FREQUENCY,
         play_startup_beep: bool = True,
     ) -> None:
         self.enabled = bool(enabled)
@@ -45,6 +51,7 @@ class HardwareFeedbackController:
         self.red_pin = int(red_pin)
         self.green_pin = int(green_pin)
         self.blue_pin = int(blue_pin)
+        self.buzzer_frequency = int(buzzer_frequency)
 
         self._lock = threading.Lock()
         self._hardware_ready = False
@@ -53,7 +60,7 @@ class HardwareFeedbackController:
         self._green_led: Optional[Any] = None
         self._blue_led: Optional[Any] = None
 
-        self._base_state: str = "normal"  # "calibrating" or "normal"
+        self._base_state: str = "CLEAN"  # "CLEAN" or "calibrating"
         self._current_state: str = "idle"
         self._alert_cancel_event = threading.Event()
         self._alert_thread: Optional[threading.Thread] = None
@@ -63,21 +70,24 @@ class HardwareFeedbackController:
             logger.info("Yerel GPIO geri bildirim devre disi (ENABLE_LOCAL_FEEDBACK=False).")
             return
 
-        if LED is None or Buzzer is None:
+        if LED is None or PWMOutputDevice is None:
             logger.info("gpiozero bulunamadi; yerel LED/Buzzer sessiz no-op modunda calisiyor.")
             return
 
         try:
+            # Common-Cathode RGB LEDs (active_high=True)
             self._red_led = LED(self.red_pin, active_high=True)
             self._green_led = LED(self.green_pin, active_high=True)
             self._blue_led = LED(self.blue_pin, active_high=True)
-            # Active-Low Buzzer: GPIO.LOW sounds buzzer, GPIO.HIGH silences buzzer
-            self._buzzer = Buzzer(self.buzzer_pin, active_high=False)
+
+            # Passive PWM Buzzer (duty 0.5 = ON, off()/0 = OFF)
+            self._buzzer = PWMOutputDevice(self.buzzer_pin, frequency=self.buzzer_frequency)
             self._all_off_unlocked()
             self._hardware_ready = True
             logger.info(
-                "Yerel GPIO geri bildirim hazir | Buzzer=GPIO%d(active_low) | RGB=(%d,%d,%d)",
+                "Yerel GPIO geri bildirim hazir | PassivePWM Buzzer=GPIO%d(%dHz) | RGB=(R:%d,G:%d,B:%d, active_high=True)",
                 self.buzzer_pin,
+                self.buzzer_frequency,
                 self.red_pin,
                 self.green_pin,
                 self.blue_pin,
@@ -108,11 +118,30 @@ class HardwareFeedbackController:
         except Exception as exc:
             logger.debug("GPIO cihaz cagrisi basarisiz (%s): %s", method_name, exc)
 
+    def _buzzer_on_unlocked(self) -> None:
+        if self._buzzer is None:
+            return
+        try:
+            self._buzzer.value = self.BUZZER_DUTY_CYCLE
+        except Exception as exc:
+            logger.debug("PWM buzzer acma hatasi: %s", exc)
+
+    def _buzzer_off_unlocked(self) -> None:
+        if self._buzzer is None:
+            return
+        try:
+            self._buzzer.off()
+        except Exception:
+            try:
+                self._buzzer.value = 0
+            except Exception as exc:
+                logger.debug("PWM buzzer kapatma hatasi: %s", exc)
+
     def _all_off_unlocked(self) -> None:
         self._safe_call(self._red_led, "off")
         self._safe_call(self._green_led, "off")
         self._safe_call(self._blue_led, "off")
-        self._safe_call(self._buzzer, "off")
+        self._buzzer_off_unlocked()
 
     def _close_devices_unlocked(self) -> None:
         self._hardware_ready = False
@@ -122,23 +151,24 @@ class HardwareFeedbackController:
             setattr(self, attr, None)
             if dev is not None:
                 try:
+                    if attr == "_buzzer":
+                        try:
+                            dev.off()
+                        except Exception:
+                            dev.value = 0
                     dev.close()
                 except Exception:
                     pass
 
     def startup_beep(self, duration_sec: float = 0.15) -> None:
-        """Emit a brief 0.15s startup beep non-blockingly."""
+        """Emit a short confirmation beep synchronously on startup so subsequent LED changes never cut it off."""
         if not self._hardware_ready or self._closed:
             return
-
-        def _beep() -> None:
-            try:
-                self._safe_call(self._buzzer, "on")
-                self._alert_cancel_event.wait(max(0.05, float(duration_sec)))
-            finally:
-                self._safe_call(self._buzzer, "off")
-
-        threading.Thread(target=_beep, name="PuffGuardStartupBeep", daemon=True).start()
+        try:
+            self._buzzer_on_unlocked()
+            time.sleep(max(0.05, float(duration_sec)))
+        finally:
+            self._buzzer_off_unlocked()
 
     def _apply_base_state_unlocked(self) -> None:
         if self._base_state == "calibrating":
@@ -146,14 +176,14 @@ class HardwareFeedbackController:
             if self._hardware_ready:
                 self._safe_call(self._red_led, "off")
                 self._safe_call(self._green_led, "off")
-                self._safe_call(self._buzzer, "off")
+                self._buzzer_off_unlocked()
                 self._safe_call(self._blue_led, "blink", on_time=0.4, off_time=0.4, background=True)
         else:
-            self._current_state = "normal"
+            self._current_state = "CLEAN"
             if self._hardware_ready:
                 self._safe_call(self._red_led, "off")
                 self._safe_call(self._blue_led, "off")
-                self._safe_call(self._buzzer, "off")
+                self._buzzer_off_unlocked()
                 self._safe_call(self._green_led, "on")
 
     def set_calibrating(self) -> None:
@@ -165,21 +195,24 @@ class HardwareFeedbackController:
             if self._current_state != "violation":
                 self._apply_base_state_unlocked()
 
-    def set_normal(self) -> None:
-        """Steady Green LED, red/blue off, buzzer silent."""
+    def set_clean(self) -> None:
+        """CLEAN state: Steady Green LED, red/blue off, buzzer silent."""
         with self._lock:
             if self._closed:
                 return
-            self._base_state = "normal"
+            self._base_state = "CLEAN"
             if self._current_state != "violation":
                 self._apply_base_state_unlocked()
 
+    def set_normal(self) -> None:
+        """Alias for set_clean() (steady Green LED, buzzer silent)."""
+        self.set_clean()
+
     def trigger_violation_alert(self, repeats: int = 6) -> None:
-        """Fast-blinking Red LED (0.2s) + intermittent buzzer (0.25s on/off x 6), then restore."""
+        """Fast-blinking Red LED (0.2s) + intermittent PWM buzzer (0.25s on/off x 6), then restore."""
         with self._lock:
             if self._closed:
                 return
-            # Cancel any previous alert sequence cleanly before starting a new one
             self._alert_cancel_event.set()
             prev_thread = self._alert_thread
 
@@ -205,17 +238,17 @@ class HardwareFeedbackController:
                         if cancel_evt.is_set() or self._closed:
                             break
                         if self._hardware_ready:
-                            self._safe_call(self._buzzer, "on")
+                            self._buzzer_on_unlocked()
                         if cancel_evt.wait(0.25):
                             break
                         if self._hardware_ready:
-                            self._safe_call(self._buzzer, "off")
+                            self._buzzer_off_unlocked()
                         if cancel_evt.wait(0.25):
                             break
                 finally:
                     with self._lock:
                         if self._hardware_ready:
-                            self._safe_call(self._buzzer, "off")
+                            self._buzzer_off_unlocked()
                         if not self._closed and self._current_state == "violation":
                             self._apply_base_state_unlocked()
 
@@ -232,7 +265,7 @@ class HardwareFeedbackController:
             self._alert_cancel_event.set()
             alert_thread = self._alert_thread
             if self._hardware_ready:
-                self._safe_call(self._buzzer, "off")
+                self._buzzer_off_unlocked()
                 self._safe_call(self._red_led, "off")
             if not self._closed:
                 self._apply_base_state_unlocked()
@@ -243,7 +276,7 @@ class HardwareFeedbackController:
         logger.info("Yerel alarm susturuldu; cihaz '%s' durumuna dondu.", self._base_state)
 
     def close(self) -> None:
-        """Stop threads and release GPIO pins safely (Active-Low buzzer forced OFF/HIGH)."""
+        """Stop threads and safely shut down PWM buzzer (value=0/off) and RGB LEDs."""
         with self._lock:
             self._closed = True
             self._alert_cancel_event.set()
@@ -255,3 +288,7 @@ class HardwareFeedbackController:
         with self._lock:
             self._close_devices_unlocked()
             self._current_state = "closed"
+
+
+# Public alias for concise imports
+HardwareFeedback = HardwareFeedbackController

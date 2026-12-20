@@ -70,12 +70,13 @@ MQ_MAX_THRESHOLD_VOLT: float = float(os.environ.get("PUFFGUARD_MQ_MAX_THRESHOLD_
 MQ_SMOKE_VOLTAGE_THRESHOLD: float = float(os.environ.get("PUFFGUARD_MQ_VOLTAGE_THRESHOLD", "0.95"))
 DHT22_GPIO_PIN: int = int(os.environ.get("PUFFGUARD_DHT22_GPIO_PIN", "4"))
 
-# Local actuator feedback (Raspberry Pi 5 GPIO: Active-Low Buzzer + RGB LED)
+# Local actuator feedback (Raspberry Pi 5 GPIO: Passive PWM Buzzer + Common-Cathode RGB LED)
 ENABLE_LOCAL_FEEDBACK: bool = _parse_bool_env("PUFFGUARD_ENABLE_LOCAL_FEEDBACK", True)
-BUZZER_PIN: int = int(os.environ.get("PUFFGUARD_BUZZER_PIN", "22"))   # Active-Low: LOW=ON, HIGH=OFF
-RGB_RED_PIN: int = int(os.environ.get("PUFFGUARD_RGB_RED_PIN", "10"))
-RGB_GREEN_PIN: int = int(os.environ.get("PUFFGUARD_RGB_GREEN_PIN", "18"))
-RGB_BLUE_PIN: int = int(os.environ.get("PUFFGUARD_RGB_BLUE_PIN", "23"))
+BUZZER_PIN: int = int(os.environ.get("PUFFGUARD_BUZZER_PIN", "25"))       # Passive PWM Buzzer (GPIO 25)
+BUZZER_PWM_FREQUENCY: int = int(os.environ.get("PUFFGUARD_BUZZER_FREQ", "2000"))
+RGB_RED_PIN: int = int(os.environ.get("PUFFGUARD_RGB_RED_PIN", "11"))     # Common Cathode (active_high=True)
+RGB_GREEN_PIN: int = int(os.environ.get("PUFFGUARD_RGB_GREEN_PIN", "7"))  # Common Cathode (active_high=True)
+RGB_BLUE_PIN: int = int(os.environ.get("PUFFGUARD_RGB_BLUE_PIN", "8"))    # Common Cathode (active_high=True)
 
 # MQTT & Hybrid Local/Hotspot/Cloud Transport (loaded from `.env`)
 ENABLE_MQTT: bool = _parse_bool_env("PUFFGUARD_ENABLE_MQTT", True)
@@ -182,9 +183,10 @@ class PuffGuardConfig:
     mq_smoke_voltage_threshold: float = MQ_SMOKE_VOLTAGE_THRESHOLD
     dht22_gpio_pin: int = DHT22_GPIO_PIN
 
-    # Local hardware feedback (Active-Low Buzzer + RGB LED)
+    # Local hardware feedback (Passive PWM Buzzer + Common-Cathode RGB LED)
     enable_local_feedback: bool = ENABLE_LOCAL_FEEDBACK
     buzzer_pin: int = BUZZER_PIN
+    buzzer_pwm_frequency: int = BUZZER_PWM_FREQUENCY
     rgb_red_pin: int = RGB_RED_PIN
     rgb_green_pin: int = RGB_GREEN_PIN
     rgb_blue_pin: int = RGB_BLUE_PIN
