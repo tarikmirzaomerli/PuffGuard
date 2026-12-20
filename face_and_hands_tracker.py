@@ -399,12 +399,13 @@ class AsyncEvidenceVideoWriter:
         pre_event_jpeg_frames: Optional[list[np.ndarray]] = None,
         config: Optional[PuffGuardConfig] = None,
         on_saved: Optional[Callable[[Path], None]] = None,
-        max_queue_size: int = 64,
+        max_queue_size: int = 240,
     ) -> None:
         self.video_path = Path(video_path)
         self.width = int(width)
         self.height = int(height)
-        self.fps = max(10.0, min(30.0, float(fps)))
+        # Preserve true capture FPS (3..30) so low-FPS Pi captures play at real-time 1x speed (10s = 10s)
+        self.fps = max(3.0, min(30.0, float(fps)))
         self.event_name = event_name
         self._pre_event_frames: list[np.ndarray] = list(pre_event_jpeg_frames or [])
         self._config = config
@@ -489,10 +490,12 @@ class AsyncEvidenceVideoWriter:
                 self._write_bgr(out, item)
 
             saved_ok = True
+            est_sec = self.written_frames / max(1.0, self.fps)
             logger.info(
-                "%s KAYDEDILDI (%d kare, atlanan=%d, %.1f FPS) -> %s",
+                "%s KAYDEDILDI (%d kare, sure=~%.1fs, atlanan=%d, %.1f FPS) -> %s",
                 self.event_name,
                 self.written_frames,
+                est_sec,
                 self.dropped_frames,
                 self.fps,
                 self.video_path,
@@ -520,6 +523,34 @@ class AsyncEvidenceVideoWriter:
                 else:
                     cleanup_old_recordings(recordings_dir=self.video_path.parent)
             gc.collect()
+
+
+def extract_timed_buffer_frames(
+    timed_buffer: deque[tuple[float, np.ndarray]],
+    window_sec: float,
+    fallback_fps: float,
+) -> tuple[list[np.ndarray], float]:
+    """Extract JPEG frames from the last `window_sec` real seconds and compute true capture FPS."""
+    snapshot = list(timed_buffer)
+    if not snapshot:
+        return [], max(3.0, min(30.0, float(fallback_fps)))
+
+    latest_ts = snapshot[-1][0]
+    selected = [(ts, jpg) for ts, jpg in snapshot if (latest_ts - ts) <= window_sec]
+    if not selected:
+        selected = snapshot
+
+    if len(selected) >= 2:
+        span = selected[-1][0] - selected[0][0]
+        if span >= 0.5:
+            true_fps = len(selected) / span
+        else:
+            true_fps = float(fallback_fps)
+    else:
+        true_fps = float(fallback_fps)
+
+    safe_fps = max(3.0, min(30.0, true_fps))
+    return [jpg for _ts, jpg in selected], safe_fps
 
 
 def save_compressed_video_async(
@@ -1590,12 +1621,13 @@ def main(
     # MediaPipe tracker (auto-selects mp.solutions vs Tasks API, or graceful YOLOv8-only fallback)
     mp_tracker = MediaPipeTracker(cfg.project_dir)
 
-    # Ring buffer storing JPEG-compressed frames for 10s rolling evidence video
-    frame_buffer: deque[np.ndarray] = deque(maxlen=cfg.ring_buffer_maxlen)
+    # Ring buffer storing (timestamp, JPEG bytes) for true real-time 10s evidence video
+    frame_buffer: deque[tuple[float, np.ndarray]] = deque(maxlen=max(300, cfg.ring_buffer_maxlen * 2))
     recording_post_event = False
     active_video_writer: Optional[AsyncEvidenceVideoWriter] = None
     active_video_name = ""
     post_event_counter = 0
+    post_event_start_time = 0.0
     event_timestamp_str = ""
     current_cig_event_id = ""
     last_mq_smoke_alert_time = 0.0
@@ -1738,12 +1770,12 @@ def main(
             frame_counter += 1
             fps_frame_counter += 1
 
-            # --- 2. NON-BLOCKING VIDEO KAYDI VE RING BUFFER ---
+            # --- 2. NON-BLOCKING VIDEO KAYDI VE ZAMAN DAMGALI RING BUFFER ---
             if recording_post_event and active_video_writer is not None:
-                # Akici video icin ham kareyi bloklamadan arka plan kuyruguna gonder (JPEG re-encode atlanir)
+                # Akici video icin ham kareyi bloklamadan arka plan kuyruguna gonder (gercek 5.0 sn boyunca)
                 active_video_writer.enqueue_frame(frame)
                 post_event_counter += 1
-                if post_event_counter >= cfg.post_event_frames_required:
+                if (current_time - post_event_start_time) >= float(cfg.post_event_seconds):
                     active_video_writer.finish(wait=False)
                     active_video_writer = None
                     last_saved_video_name = active_video_name
@@ -1759,14 +1791,14 @@ def main(
                     recording_post_event = False
                     post_event_counter = 0
             else:
-                # Normal izlemede bellek dostu JPEG sikistirmali ring-buffer (10sn)
+                # Normal izlemede bellek dostu zaman damgali JPEG ring-buffer (10sn)
                 ok_enc, enc_frame = cv2.imencode(
                     ".jpg",
                     frame,
                     [cv2.IMWRITE_JPEG_QUALITY, cfg.jpeg_quality],
                 )
                 if ok_enc:
-                    frame_buffer.append(enc_frame)
+                    frame_buffer.append((current_time, enc_frame))
 
             # --- 2B. KALIBRASYON LED GECISI VE DONANIMSAL MQ DUMAN KURALI ---
             is_cal_now = sensor_manager.is_calibrated
@@ -1787,7 +1819,11 @@ def main(
                 mq_event_id = f"mq_{mq_ts}"
                 mq_video_name = f"mq_smoke_10s_{mq_ts}.mp4"
                 mq_video_path = cfg.output_dir / mq_video_name
-                save_fps = float(fps if fps >= 8 else cfg.target_fps)
+                mq_frames, save_fps = extract_timed_buffer_frames(
+                    frame_buffer,
+                    window_sec=float(cfg.ring_buffer_seconds),
+                    fallback_fps=max(3.0, float(fps)),
+                )
 
                 feedback.trigger_violation_alert()
                 _publish_violation_event(
@@ -1796,7 +1832,7 @@ def main(
                     confidence=1.0,
                 )
                 save_compressed_video_async(
-                    list(frame_buffer),
+                    mq_frames,
                     mq_video_path,
                     width=w,
                     height=h,
@@ -1938,11 +1974,15 @@ def main(
                     now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
                     sleep_video_name = f"sleep_alert_{now_str}.mp4"
                     sleep_video_path = cfg.output_dir / sleep_video_name
-                    save_fps = float(fps if fps >= 8 else cfg.target_fps)
+                    sleep_frames, save_fps = extract_timed_buffer_frames(
+                        frame_buffer,
+                        window_sec=float(cfg.ring_buffer_seconds),
+                        fallback_fps=max(3.0, float(fps)),
+                    )
 
                     sleep_event_id = f"sleep_{now_str}"
                     save_compressed_video_async(
-                        list(frame_buffer),
+                        sleep_frames,
                         sleep_video_path,
                         width=w,
                         height=h,
@@ -2126,14 +2166,18 @@ def main(
             if alarm_triggered:
                 recording_post_event = True
                 post_event_counter = 0
+                post_event_start_time = current_time
                 event_timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
                 current_cig_event_id = f"cig_{event_timestamp_str}"
                 active_video_name = f"cigarette_video_10s_{event_timestamp_str}.mp4"
                 active_video_path = cfg.output_dir / active_video_name
-                save_fps = float(fps if fps >= 8 else cfg.target_fps)
-                pre_frames = list(frame_buffer)[-cfg.post_event_frames_required :]
+                pre_frames, save_fps = extract_timed_buffer_frames(
+                    frame_buffer,
+                    window_sec=float(cfg.post_event_seconds),
+                    fallback_fps=max(3.0, float(fps)),
+                )
 
-                # 5sn oncesi tamponu + canli 5sn ham kareleri arka plan kuyruguyla kesintisiz yaz
+                # 5sn oncesi tamponu + gercek 5sn canli ham kareleri gercek FPS ile kesintisiz yaz
                 active_video_writer = AsyncEvidenceVideoWriter(
                     video_path=active_video_path,
                     width=w,
