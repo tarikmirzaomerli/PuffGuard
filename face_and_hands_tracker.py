@@ -1897,23 +1897,26 @@ def main(
 
                 cached_has_face = face_lms is not None
 
-                # Obstruction analysis (Gaussian blur removes OV5647 high-ISO grain on covered lens)
+                # Obstruction analysis (strictly reject empty-room/wall false positives;
+                # only trigger on truly dark covered lens OR completely out-of-focus uniform surface)
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                gray_smooth = cv2.GaussianBlur(gray, (5, 5), 0)
+                gray_smooth = cv2.GaussianBlur(gray, (3, 3), 0)
                 avg_brightness = float(np.mean(gray_smooth))
                 std_brightness = float(np.std(gray_smooth))
                 laplacian_var = float(cv2.Laplacian(gray_smooth, cv2.CV_64F).var())
-                edges = cv2.Canny(gray_smooth, 40, 120)
+                edges = cv2.Canny(gray_smooth, 50, 140)
                 edge_count = int(np.count_nonzero(edges))
 
                 if cached_has_face:
                     cached_is_obstructed = False
                     cached_block_reason = ""
-                elif avg_brightness < cfg.brightness_obstruction_threshold:
+                elif avg_brightness < cfg.brightness_obstruction_threshold and std_brightness < 16.0:
                     cached_is_obstructed = True
                     cached_block_reason = "Karartma / Siyah Kapak"
-                elif (edge_count < cfg.edge_count_threshold and (std_brightness < 20.0 or laplacian_var < 35.0)) or (
-                    std_brightness < 14.0 and laplacian_var < 25.0
+                elif (
+                    edge_count < cfg.edge_count_threshold
+                    and std_brightness < 10.0
+                    and laplacian_var < 10.0
                 ):
                     cached_is_obstructed = True
                     cached_block_reason = "Kagit / Lense Yapisik Engel"

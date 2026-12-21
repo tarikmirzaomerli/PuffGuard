@@ -191,8 +191,8 @@ class PuffGuardConfig:
     # Camera obstruction / loss detection
     block_duration_req_sec: float = float(os.environ.get("PUFFGUARD_BLOCK_DURATION_SEC", "10.0"))
     security_cooldown_sec: float = 60.0        # 1 minute
-    brightness_obstruction_threshold: float = 28.0
-    edge_count_threshold: int = 250
+    brightness_obstruction_threshold: float = 20.0
+    edge_count_threshold: int = 80
 
     # Notifications & TTS
     enable_tts: bool = _parse_bool_env("PUFFGUARD_ENABLE_TTS", True)
