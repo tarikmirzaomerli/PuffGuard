@@ -388,6 +388,23 @@
       height: 100%;
       object-fit: contain;
       display: block;
+      opacity: 0;
+      transition: opacity 0.15s ease;
+    }
+
+    .viewport img.ready {
+      opacity: 1;
+    }
+
+    .viewport-empty {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #94a3b8;
+      font-size: 0.82rem;
+      pointer-events: none;
     }
 
     /* Integrated Telemetry Strip under Camera */
@@ -803,12 +820,10 @@
         </div>
 
         <div class="viewport">
+          <div id="liveFeedEmpty" class="viewport-empty">Canlı kamera karesi bekleniyor...</div>
           <img
             id="liveFeedImg"
-            src="/video_feed"
             alt="PuffGuard Canlı Kamera Akışı"
-            onerror="scheduleLiveFeedReconnect()"
-            onload="markLiveFeedOk()"
           />
         </div>
 
@@ -932,7 +947,10 @@
 
   <script>
     let lastEventsSignature = "";
-    let liveFeedRetryTimer = null;
+    let currentFrameObjectUrl = null;
+    let liveStreamRunning = false;
+    const LIVE_FRAME_INTERVAL_MS = 160;
+    const LIVE_FRAME_RETRY_MS = 1200;
 
     function switchAiTab(tab) {
       const isAdvice = tab === "advice";
@@ -944,26 +962,62 @@
       document.getElementById("tabPaneSummary").classList.toggle("active", !isAdvice);
     }
 
-    function markLiveFeedOk() {
+    function setLiveFeedStatus(online, text) {
       const b = document.getElementById("liveFeedBadge");
-      if (b) {
-        b.className = "tag online";
-        b.innerHTML = `<span class="dot"></span>Canlı Yayın Aktif`;
-      }
+      if (!b) return;
+      b.className = online ? "tag online" : "tag";
+      b.innerHTML = `<span class="dot"></span>${escapeHtml(text)}`;
     }
 
-    function scheduleLiveFeedReconnect() {
-      const b = document.getElementById("liveFeedBadge");
-      if (b) {
-        b.className = "tag";
-        b.innerHTML = `<span class="dot"></span>Kamera Karesi Bekleniyor`;
+    async function pullLiveFrameLoop() {
+      if (liveStreamRunning) return;
+      liveStreamRunning = true;
+
+      const img = document.getElementById("liveFeedImg");
+      const emptyEl = document.getElementById("liveFeedEmpty");
+
+      while (liveStreamRunning) {
+        const startMs = performance.now();
+        let ok = false;
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 4000);
+
+        try {
+          const res = await fetch(`/api/live_frame?t=${Date.now()}`, {
+            cache: "no-store",
+            signal: controller.signal
+          });
+          if (res.ok) {
+            const blob = await res.blob();
+            if (blob && blob.size > 64) {
+              const nextUrl = URL.createObjectURL(blob);
+              const prevUrl = currentFrameObjectUrl;
+              currentFrameObjectUrl = nextUrl;
+              img.src = nextUrl;
+              img.classList.add("ready");
+              if (emptyEl) emptyEl.style.display = "none";
+              if (prevUrl) {
+                setTimeout(() => URL.revokeObjectURL(prevUrl), 500);
+              }
+              setLiveFeedStatus(true, "Canlı Yayın Aktif");
+              ok = true;
+            }
+          }
+        } catch (_err) {
+          ok = false;
+        } finally {
+          clearTimeout(timeoutId);
+        }
+
+        if (!ok) {
+          setLiveFeedStatus(false, "Kamera Karesi Bekleniyor");
+          await new Promise(r => setTimeout(r, LIVE_FRAME_RETRY_MS));
+        } else {
+          const elapsed = performance.now() - startMs;
+          const waitMs = Math.max(40, LIVE_FRAME_INTERVAL_MS - elapsed);
+          await new Promise(r => setTimeout(r, waitMs));
+        }
       }
-      if (liveFeedRetryTimer) return;
-      liveFeedRetryTimer = setTimeout(() => {
-        liveFeedRetryTimer = null;
-        const img = document.getElementById("liveFeedImg");
-        if (img) img.src = `/video_feed?t=${Date.now()}`;
-      }, 3000);
     }
 
     function showToast(msg) {
@@ -1189,6 +1243,7 @@
 
     pollState();
     setInterval(pollState, 2500);
+    pullLiveFrameLoop();
   </script>
 </body>
 </html>
