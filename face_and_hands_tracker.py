@@ -1080,6 +1080,8 @@ def write_live_preview_frame_atomic(
     has_face: bool,
     is_camera_obstructed: bool,
     fps: int,
+    block_duration: float = 0.0,
+    block_duration_req: float = 10.0,
     jpeg_quality: int = 60,
     preview_width: int = 480,
     preview_height: int = 360,
@@ -1111,7 +1113,10 @@ def write_live_preview_frame_atomic(
             cv2.putText(annotated, txt, (fx1, max(16, fy1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
 
         # Compact live status bar
-        status_tag = "OBSTRUCTED" if is_camera_obstructed else ("FACE_DETECTED" if has_face else "NO_FACE")
+        if is_camera_obstructed:
+            status_tag = f"OBSTRUCTED {min(block_duration, block_duration_req):.0f}/{int(block_duration_req)}s"
+        else:
+            status_tag = "FACE_DETECTED" if has_face else "NO_FACE"
         status_col = (0, 0, 255) if is_camera_obstructed else ((0, 255, 0) if has_face else (0, 200, 255))
         cv2.putText(
             annotated,
@@ -1660,6 +1665,7 @@ def main(
     consecutive_detection_count = 0
     sleep_start_time: Optional[float] = None
     block_start_time: Optional[float] = None
+    last_obstructed_seen_time: float = 0.0
     camera_loss_start_time: Optional[float] = None
     last_hand_near_mouth_time = 0.0
     last_cigarette_notification_time = 0.0
@@ -1891,12 +1897,13 @@ def main(
 
                 cached_has_face = face_lms is not None
 
-                # Obstruction analysis (brightness + variance + Canny edges)
+                # Obstruction analysis (Gaussian blur removes OV5647 high-ISO grain on covered lens)
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                avg_brightness = float(np.mean(gray))
-                std_brightness = float(np.std(gray))
-                laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-                edges = cv2.Canny(gray, 40, 120)
+                gray_smooth = cv2.GaussianBlur(gray, (5, 5), 0)
+                avg_brightness = float(np.mean(gray_smooth))
+                std_brightness = float(np.std(gray_smooth))
+                laplacian_var = float(cv2.Laplacian(gray_smooth, cv2.CV_64F).var())
+                edges = cv2.Canny(gray_smooth, 40, 120)
                 edge_count = int(np.count_nonzero(edges))
 
                 if cached_has_face:
@@ -1905,8 +1912,8 @@ def main(
                 elif avg_brightness < cfg.brightness_obstruction_threshold:
                     cached_is_obstructed = True
                     cached_block_reason = "Karartma / Siyah Kapak"
-                elif edge_count < cfg.edge_count_threshold and (
-                    std_brightness < 14.0 or laplacian_var < 25.0
+                elif (edge_count < cfg.edge_count_threshold and (std_brightness < 20.0 or laplacian_var < 35.0)) or (
+                    std_brightness < 14.0 and laplacian_var < 25.0
                 ):
                     cached_is_obstructed = True
                     cached_block_reason = "Kagit / Lense Yapisik Engel"
@@ -1914,7 +1921,7 @@ def main(
                     cached_is_obstructed = False
                     cached_block_reason = ""
 
-                del gray, edges
+                del gray, gray_smooth, edges
 
                 cached_lip_center = None
                 cached_eyes_closed = False
@@ -1948,9 +1955,10 @@ def main(
             eyes_closed = cached_eyes_closed
             hand_pos = cached_hand_pos
 
-            # --- 4. KAMERA ENGELLEME SAYACI (1 DAKIKA) ---
+            # --- 4. KAMERA ENGELLEME SAYACI (TOLERANSLI + 10 SN KANIT VIDEOSU) ---
             block_duration = 0.0
             if is_camera_obstructed:
+                last_obstructed_seen_time = current_time
                 if block_start_time is None:
                     block_start_time = current_time
                 block_duration = current_time - block_start_time
@@ -1958,26 +1966,49 @@ def main(
                 if block_duration >= cfg.block_duration_req_sec:
                     if (current_time - last_blocked_notification_time) >= cfg.security_cooldown_sec:
                         now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        block_event_id = f"block_{now_str}"
                         blocked_photo_name = f"camera_blocked_{now_str}.jpg"
                         blocked_photo_path = cfg.output_dir / blocked_photo_name
                         cv2.imwrite(str(blocked_photo_path), frame)
                         logger.info("Kamera engelleme fotografi kaydedildi: %s", blocked_photo_path)
 
+                        block_video_name = f"camera_blocked_10s_{now_str}.mp4"
+                        block_video_path = cfg.output_dir / block_video_name
+                        block_frames, save_fps = extract_timed_buffer_frames(
+                            frame_buffer,
+                            window_sec=float(cfg.ring_buffer_seconds),
+                            fallback_fps=max(3.0, float(fps)),
+                        )
+
                         send_alert_notification(
                             "UYARI: Kamera Önü Engellendi!",
-                            f"Kamera görüşü {int(cfg.block_duration_req_sec)} saniyedir kapalı/engelli ({block_reason}). Fotoğraf: {blocked_photo_name}",
+                            f"Kamera görüşü {int(cfg.block_duration_req_sec)} saniyedir kapalı/engelli ({block_reason}). Video: {block_video_name}",
                             cfg,
                         )
                         feedback.trigger_violation_alert()
                         _publish_violation_event(
-                            event_id=f"block_{now_str}",
+                            event_id=block_event_id,
                             reason=f"camera_obstructed:{block_reason}",
                             confidence=1.0,
                         )
+                        save_compressed_video_async(
+                            block_frames,
+                            block_video_path,
+                            width=w,
+                            height=h,
+                            fps=save_fps,
+                            event_name="KAMERA ENGEL VIDEOSU",
+                            config=cfg,
+                            on_saved=lambda saved_p, eid=block_event_id: _on_evidence_saved(saved_p, eid),
+                        )
                         voice.speak_async("Uyarı! Kamera görüşü engellendi.")
                         last_blocked_notification_time = current_time
-            else:
-                block_start_time = None
+            elif block_start_time is not None:
+                # Kisa sureli otomatik pozlama titremelerinde (1.5 sn alti) sayaci sifirlama
+                if (current_time - last_obstructed_seen_time) > 1.5:
+                    block_start_time = None
+                else:
+                    block_duration = current_time - block_start_time
 
             # --- 5. UYKU SAYACI (1 DAKIKA) ---
             sleep_cooldown_remaining = max(0.0, cfg.sleep_cooldown_sec - (current_time - last_sleep_notification_time))
@@ -2243,6 +2274,8 @@ def main(
                     has_face=has_face,
                     is_camera_obstructed=is_camera_obstructed,
                     fps=fps,
+                    block_duration=block_duration,
+                    block_duration_req=cfg.block_duration_req_sec,
                     jpeg_quality=cfg.live_stream_jpeg_quality,
                 )
                 last_live_frame_write_time = current_time
