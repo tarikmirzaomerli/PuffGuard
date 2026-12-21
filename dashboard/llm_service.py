@@ -104,12 +104,28 @@ class PuffGuardLLMService:
                 text = data["choices"][0]["message"]["content"].strip()
                 return text, None
 
-            # Google Gemini: auto-detect Vertex AI Express Mode (`AQ.*` keys) vs AI Studio (`AIza*` keys)
-            is_vertex_express = (self.provider in {"vertex", "vertex_ai", "vertexai"}) or self.api_key.startswith("AQ.")
+            # Google Gemini: support both AI Studio (`AIza*` and newer `AQ.*` Auth keys)
+            # and Vertex AI Express Mode (`AQ.*` keys with Vertex AI API enabled).
             primary_model = self.model or "gemini-2.5-flash"
-            candidate_models = [primary_model]
-            if primary_model != "gemini-2.0-flash":
-                candidate_models.append("gemini-2.0-flash")
+            candidate_models: list[str] = []
+            for m in (primary_model, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"):
+                if m and m not in candidate_models:
+                    candidate_models.append(m)
+
+            prefer_vertex = self.provider in {"vertex", "vertex_ai", "vertexai"}
+            endpoints: list[tuple[str, str]] = []
+            if prefer_vertex:
+                for m in candidate_models:
+                    endpoints.append(("vertex", f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent"))
+                for m in candidate_models:
+                    endpoints.append(("gemini", f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"))
+            else:
+                # Always try native Gemini API with `x-goog-api-key` header first (required for new `AQ.*` AI Studio keys)
+                for m in candidate_models:
+                    endpoints.append(("gemini", f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"))
+                if self.api_key.startswith("AQ."):
+                    for m in candidate_models[:2]:
+                        endpoints.append(("vertex", f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent"))
 
             headers = {
                 "x-goog-api-key": self.api_key,
@@ -121,32 +137,28 @@ class PuffGuardLLMService:
                 "generationConfig": {"temperature": 0.3},
             }
 
-            last_err: Optional[str] = None
-            for model_name in candidate_models:
-                if is_vertex_express:
-                    url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model_name}:generateContent"
-                else:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-
+            errors: list[str] = []
+            for target_kind, url in endpoints:
                 resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout_sec)
-                if resp.status_code == 404 and model_name != candidate_models[-1]:
-                    last_err = f"404 Not Found ({model_name})"
+                if resp.ok:
+                    data = resp.json()
+                    candidates = data.get("candidates") or []
+                    parts = candidates[0]["content"]["parts"] if candidates else []
+                    text = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
+                    if text:
+                        return text, None
+                    errors.append(f"{target_kind}: bos yanit")
                     continue
-                if not resp.ok:
-                    body_preview = (resp.text or "").strip().replace("\n", " ")[:240]
-                    last_err = self._sanitize_error(f"HTTP {resp.status_code} ({model_name}): {body_preview}")
-                    logger.warning("LLM API hatasi (%s/%s): %s", self.provider, model_name, last_err)
-                    return None, last_err
 
-                data = resp.json()
-                candidates = data.get("candidates") or []
-                parts = candidates[0]["content"]["parts"] if candidates else []
-                text = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
-                if not text:
-                    return None, "Gemini bos yanit dondurdu."
-                return text, None
+                body_preview = (resp.text or "").strip().replace("\n", " ")[:180]
+                errors.append(self._sanitize_error(f"{target_kind} HTTP {resp.status_code}: {body_preview}"))
+                # Stop early only on clear auth/quota errors when we already tried both surfaces
+                if resp.status_code in {401, 429} and not self.api_key.startswith("AQ."):
+                    break
 
-            return None, last_err or "Gemini modeli bulunamadi."
+            final_err = " | ".join(errors[:3]) or "Gemini API yanit vermedi."
+            logger.warning("LLM API cagrisi basarisiz (%s/%s): %s", self.provider, primary_model, final_err)
+            return None, final_err
         except Exception as exc:
             clean_err = self._sanitize_error(str(exc))
             logger.warning("LLM API cagrisi basarisiz (%s/%s): %s", self.provider, self.model, clean_err)
