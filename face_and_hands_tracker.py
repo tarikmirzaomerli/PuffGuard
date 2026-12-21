@@ -1732,8 +1732,8 @@ def main(
                             logger.info("Kapanmadan onceki kare kaydedildi: %s", closed_photo_path)
 
                         send_alert_notification(
-                            "UYARI: Kamera 1 Dakikadır Engellendi!",
-                            "Kamera görüntüsü 1 dakikadır alınamıyor. Yeniden bağlanma deneniyor.",
+                            f"UYARI: Kamera {int(cfg.block_duration_req_sec)} Saniyedir Engellendi!",
+                            f"Kamera görüntüsü {int(cfg.block_duration_req_sec)} saniyedir alınamıyor. Yeniden bağlanma deneniyor.",
                             cfg,
                         )
                         voice.speak_async("Uyarı! Kamera görüşü engellendi.")
@@ -1965,7 +1965,7 @@ def main(
 
                         send_alert_notification(
                             "UYARI: Kamera Önü Engellendi!",
-                            f"Kamera görüşü 1 dakikadır kapalı/engelli ({block_reason}). Fotoğraf: {blocked_photo_name}",
+                            f"Kamera görüşü {int(cfg.block_duration_req_sec)} saniyedir kapalı/engelli ({block_reason}). Fotoğraf: {blocked_photo_name}",
                             cfg,
                         )
                         feedback.trigger_violation_alert()

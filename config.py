@@ -189,7 +189,7 @@ class PuffGuardConfig:
     sleep_cooldown_sec: float = 120.0          # 2 minutes
 
     # Camera obstruction / loss detection
-    block_duration_req_sec: float = 60.0       # Continuous 1 minute
+    block_duration_req_sec: float = float(os.environ.get("PUFFGUARD_BLOCK_DURATION_SEC", "10.0"))
     security_cooldown_sec: float = 120.0       # 2 minutes
     brightness_obstruction_threshold: float = 22.0
     edge_count_threshold: int = 150

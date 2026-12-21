@@ -15,6 +15,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -57,6 +58,9 @@ class PuffGuardLLMService:
         self.log_file = Path(log_file)
         self.timeout_sec = float(timeout_sec)
         self._log_lock = threading.Lock()
+        self._discovered_gemini_models: list[str] = []
+        self._models_discovered_at: float = 0.0
+        self._active_gemini_model: Optional[str] = None
 
     @property
     def is_configured(self) -> bool:
@@ -65,7 +69,7 @@ class PuffGuardLLMService:
     def status(self) -> dict[str, Any]:
         return {
             "provider": self.provider,
-            "model": self.model,
+            "model": self._active_gemini_model or self.model,
             "configured": self.is_configured,
             "log_file": str(self.log_file),
         }
@@ -75,6 +79,68 @@ class PuffGuardLLMService:
         if self.api_key and self.api_key in message:
             return message.replace(self.api_key, "***REDACTED***")
         return message
+
+    def _discover_gemini_models(self, headers: dict[str, str]) -> list[str]:
+        """Query Google's live /v1beta/models list and rank fast Flash/Lite models supporting generateContent."""
+        now = time.time()
+        if self._discovered_gemini_models and (now - self._models_discovered_at) < 1800.0:
+            return list(self._discovered_gemini_models)
+
+        try:
+            resp = requests.get(
+                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+                headers=headers,
+                timeout=(6.0, 10.0),
+            )
+            if not resp.ok:
+                return []
+            raw_models = resp.json().get("models") or []
+            supported: list[str] = []
+            for item in raw_models:
+                methods = item.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                name = str(item.get("name") or "")
+                if name.startswith("models/"):
+                    name = name[len("models/") :]
+                lower = name.lower()
+                if not name or "embedding" in lower or "imagen" in lower or "veo" in lower or "tts" in lower or "audio" in lower or "robotics" in lower or "computer-use" in lower:
+                    continue
+                if "gemini" in lower:
+                    supported.append(name)
+
+            # Prefer fast, low-latency, high-availability flash-lite & flash models first
+            def _rank(m: str) -> tuple[int, str]:
+                lm = m.lower()
+                if "flash-lite" in lm and "preview" not in lm and "exp" not in lm:
+                    return (0, m)
+                if "flash-lite" in lm:
+                    return (1, m)
+                if lm == "gemini-flash-latest" or lm == "gemini-flash-lite-latest":
+                    return (2, m)
+                if "flash" in lm and "preview" not in lm and "exp" not in lm:
+                    return (3, m)
+                if "flash" in lm:
+                    return (4, m)
+                return (5, m)
+
+            # Sort newest version first within each tier
+            supported.sort(key=lambda m: (_rank(m)[0], m), reverse=False)
+            # Within same tier prefer higher version number (e.g. 3.x / 2.5 over older)
+            tiered: list[str] = []
+            for tier in range(6):
+                tier_items = [m for m in supported if _rank(m)[0] == tier]
+                tier_items.sort(reverse=True)
+                tiered.extend(tier_items)
+
+            self._discovered_gemini_models = tiered[:8]
+            self._models_discovered_at = now
+            if self._discovered_gemini_models:
+                logger.info("Canli Gemini modelleri kesfedildi: %s", ", ".join(self._discovered_gemini_models[:5]))
+            return list(self._discovered_gemini_models)
+        except Exception as exc:
+            logger.debug("Gemini model kesfi atlandi: %s", self._sanitize_error(str(exc)))
+            return []
 
     def _call_provider(self, system_instruction: str, prompt: str) -> tuple[Optional[str], Optional[str]]:
         """Invoke configured Gemini (AI Studio / Vertex Express Mode) or OpenAI REST endpoint."""
@@ -98,19 +164,33 @@ class PuffGuardLLMService:
                     ],
                     "temperature": 0.3,
                 }
-                resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout_sec)
+                resp = requests.post(url, headers=headers, json=payload, timeout=(8.0, self.timeout_sec))
                 resp.raise_for_status()
                 data = resp.json()
                 text = data["choices"][0]["message"]["content"].strip()
                 return text, None
 
-            # Google Gemini: support both AI Studio (`AIza*` and newer `AQ.*` Auth keys)
-            # and Vertex AI Express Mode (`AQ.*` keys with Vertex AI API enabled).
-            primary_model = self.model or "gemini-2.5-flash"
+            headers = {
+                "x-goog-api-key": self.api_key,
+                "Content-Type": "application/json",
+            }
+
+            # Build prioritized model list: last known working -> discovered live models -> safe defaults
+            discovered = self._discover_gemini_models(headers)
             candidate_models: list[str] = []
-            for m in (primary_model, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"):
+            seed_models = [
+                self._active_gemini_model or "",
+                *discovered,
+                "gemini-flash-lite-latest",
+                "gemini-flash-latest",
+                self.model or "",
+            ]
+            for m in seed_models:
                 if m and m not in candidate_models:
                     candidate_models.append(m)
+
+            # Limit attempts per request so total response stays fast
+            candidate_models = candidate_models[:5]
 
             prefer_vertex = self.provider in {"vertex", "vertex_ai", "vertexai"}
             endpoints: list[tuple[str, str, str]] = []
@@ -120,65 +200,59 @@ class PuffGuardLLMService:
                 for m in candidate_models:
                     endpoints.append(("gemini", m, f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"))
             else:
-                # Always try native Gemini API with `x-goog-api-key` header first (required for new `AQ.*` AI Studio keys)
                 for m in candidate_models:
                     endpoints.append(("gemini", m, f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"))
-                if self.api_key.startswith("AQ."):
-                    for m in candidate_models[:2]:
-                        endpoints.append(("vertex", m, f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent"))
-
-            headers = {
-                "x-goog-api-key": self.api_key,
-                "Content-Type": "application/json",
-            }
 
             errors: list[str] = []
             for target_kind, model_name, url in endpoints:
-                gen_cfg: dict[str, Any] = {
-                    "temperature": 0.3,
-                    "maxOutputTokens": 512,
-                }
-                # Disable slow internal reasoning on Gemini 2.5 Flash so responses arrive in ~1-2s instead of timing out
-                if "2.5" in model_name:
-                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-
                 payload = {
                     "systemInstruction": {"parts": [{"text": system_instruction}]},
                     "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                    "generationConfig": gen_cfg,
+                    "generationConfig": {
+                        "temperature": 0.3,
+                        "maxOutputTokens": 512,
+                    },
                 }
 
-                try:
-                    resp = requests.post(
-                        url,
-                        headers=headers,
-                        json=payload,
-                        timeout=(8.0, self.timeout_sec),
-                    )
-                except requests.Timeout:
-                    errors.append(f"{target_kind}/{model_name}: timeout ({self.timeout_sec:.0f}s)")
-                    continue
-                except requests.RequestException as req_exc:
-                    errors.append(self._sanitize_error(f"{target_kind}/{model_name}: {req_exc}"))
-                    continue
+                # Try once; if temporary 503 (high demand), retry once briefly before moving to next model
+                for attempt in range(2):
+                    try:
+                        resp = requests.post(
+                            url,
+                            headers=headers,
+                            json=payload,
+                            timeout=(8.0, self.timeout_sec),
+                        )
+                    except requests.Timeout:
+                        errors.append(f"{target_kind}/{model_name}: timeout ({self.timeout_sec:.0f}s)")
+                        break
+                    except requests.RequestException as req_exc:
+                        errors.append(self._sanitize_error(f"{target_kind}/{model_name}: {req_exc}"))
+                        break
 
-                if resp.ok:
-                    data = resp.json()
-                    candidates = data.get("candidates") or []
-                    parts = candidates[0]["content"]["parts"] if candidates else []
-                    text = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
-                    if text:
-                        return text, None
-                    errors.append(f"{target_kind}/{model_name}: bos yanit")
-                    continue
+                    if resp.ok:
+                        data = resp.json()
+                        candidates = data.get("candidates") or []
+                        parts = candidates[0]["content"]["parts"] if candidates else []
+                        text = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
+                        if text:
+                            self._active_gemini_model = model_name
+                            return text, None
+                        errors.append(f"{target_kind}/{model_name}: bos yanit")
+                        break
 
-                body_preview = (resp.text or "").strip().replace("\n", " ")[:180]
-                errors.append(self._sanitize_error(f"{target_kind}/{model_name} HTTP {resp.status_code}: {body_preview}"))
-                if resp.status_code in {401, 429} and not self.api_key.startswith("AQ."):
+                    if resp.status_code == 503 and attempt == 0:
+                        time.sleep(1.0)
+                        continue
+
+                    body_preview = (resp.text or "").strip().replace("\n", " ")[:180]
+                    errors.append(self._sanitize_error(f"{target_kind}/{model_name} HTTP {resp.status_code}: {body_preview}"))
+                    if resp.status_code == 401:
+                        return None, errors[-1]
                     break
 
             final_err = " | ".join(errors[:3]) or "Gemini API yanit vermedi."
-            logger.warning("LLM API cagrisi basarisiz (%s/%s): %s", self.provider, primary_model, final_err)
+            logger.warning("LLM API cagrisi basarisiz (%s): %s", self.provider, final_err)
             return None, final_err
         except Exception as exc:
             clean_err = self._sanitize_error(str(exc))
