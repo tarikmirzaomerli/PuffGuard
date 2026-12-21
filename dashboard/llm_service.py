@@ -49,7 +49,7 @@ class PuffGuardLLMService:
         api_key: Optional[str] = None,
         model: Optional[str] = None,
         log_file: Path = LLM_TEST_LOG_FILE,
-        timeout_sec: float = 20.0,
+        timeout_sec: float = 35.0,
     ) -> None:
         self.provider = (provider if provider is not None else os.environ.get("LLM_PROVIDER", LLM_PROVIDER)).strip().lower()
         self.api_key = (api_key if api_key is not None else os.environ.get("LLM_API_KEY", LLM_API_KEY)).strip()
@@ -113,33 +113,55 @@ class PuffGuardLLMService:
                     candidate_models.append(m)
 
             prefer_vertex = self.provider in {"vertex", "vertex_ai", "vertexai"}
-            endpoints: list[tuple[str, str]] = []
+            endpoints: list[tuple[str, str, str]] = []
             if prefer_vertex:
                 for m in candidate_models:
-                    endpoints.append(("vertex", f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent"))
+                    endpoints.append(("vertex", m, f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent"))
                 for m in candidate_models:
-                    endpoints.append(("gemini", f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"))
+                    endpoints.append(("gemini", m, f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"))
             else:
                 # Always try native Gemini API with `x-goog-api-key` header first (required for new `AQ.*` AI Studio keys)
                 for m in candidate_models:
-                    endpoints.append(("gemini", f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"))
+                    endpoints.append(("gemini", m, f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"))
                 if self.api_key.startswith("AQ."):
                     for m in candidate_models[:2]:
-                        endpoints.append(("vertex", f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent"))
+                        endpoints.append(("vertex", m, f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent"))
 
             headers = {
                 "x-goog-api-key": self.api_key,
                 "Content-Type": "application/json",
             }
-            payload = {
-                "systemInstruction": {"parts": [{"text": system_instruction}]},
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.3},
-            }
 
             errors: list[str] = []
-            for target_kind, url in endpoints:
-                resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout_sec)
+            for target_kind, model_name, url in endpoints:
+                gen_cfg: dict[str, Any] = {
+                    "temperature": 0.3,
+                    "maxOutputTokens": 512,
+                }
+                # Disable slow internal reasoning on Gemini 2.5 Flash so responses arrive in ~1-2s instead of timing out
+                if "2.5" in model_name:
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system_instruction}]},
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": gen_cfg,
+                }
+
+                try:
+                    resp = requests.post(
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=(8.0, self.timeout_sec),
+                    )
+                except requests.Timeout:
+                    errors.append(f"{target_kind}/{model_name}: timeout ({self.timeout_sec:.0f}s)")
+                    continue
+                except requests.RequestException as req_exc:
+                    errors.append(self._sanitize_error(f"{target_kind}/{model_name}: {req_exc}"))
+                    continue
+
                 if resp.ok:
                     data = resp.json()
                     candidates = data.get("candidates") or []
@@ -147,12 +169,11 @@ class PuffGuardLLMService:
                     text = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
                     if text:
                         return text, None
-                    errors.append(f"{target_kind}: bos yanit")
+                    errors.append(f"{target_kind}/{model_name}: bos yanit")
                     continue
 
                 body_preview = (resp.text or "").strip().replace("\n", " ")[:180]
-                errors.append(self._sanitize_error(f"{target_kind} HTTP {resp.status_code}: {body_preview}"))
-                # Stop early only on clear auth/quota errors when we already tried both surfaces
+                errors.append(self._sanitize_error(f"{target_kind}/{model_name} HTTP {resp.status_code}: {body_preview}"))
                 if resp.status_code in {401, 429} and not self.api_key.startswith("AQ."):
                     break
 

@@ -717,7 +717,7 @@ async def api_command(req: CommandRequest) -> dict[str, Any]:
 
 
 @app.post("/api/llm/advise")
-async def api_llm_advise() -> dict[str, Any]:
+def api_llm_advise() -> dict[str, Any]:
     try:
         with hub._lock:
             history = list(hub.telemetry_history)
@@ -731,7 +731,7 @@ async def api_llm_advise() -> dict[str, Any]:
 
 
 @app.post("/api/llm/summarize")
-async def api_llm_summarize() -> dict[str, Any]:
+def api_llm_summarize() -> dict[str, Any]:
     try:
         with hub._lock:
             events = list(hub.events)
