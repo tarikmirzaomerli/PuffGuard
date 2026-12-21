@@ -70,8 +70,14 @@ class PuffGuardLLMService:
             "log_file": str(self.log_file),
         }
 
+    def _sanitize_error(self, message: str) -> str:
+        """Ensure API keys never appear in logs or llm_test_logs.json."""
+        if self.api_key and self.api_key in message:
+            return message.replace(self.api_key, "***REDACTED***")
+        return message
+
     def _call_provider(self, system_instruction: str, prompt: str) -> tuple[Optional[str], Optional[str]]:
-        """Invoke configured Gemini or OpenAI REST endpoint; return (text, error)."""
+        """Invoke configured Gemini (AI Studio / Vertex Express Mode) or OpenAI REST endpoint."""
         if not self.is_configured:
             return None, "LLM_API_KEY .env dosyasinda tanimli degil."
         if requests is None:
@@ -98,29 +104,53 @@ class PuffGuardLLMService:
                 text = data["choices"][0]["message"]["content"].strip()
                 return text, None
 
-            # Default: Google Gemini API
-            model_name = self.model or "gemini-2.5-flash"
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model_name}:generateContent?key={self.api_key}"
-            )
+            # Google Gemini: auto-detect Vertex AI Express Mode (`AQ.*` keys) vs AI Studio (`AIza*` keys)
+            is_vertex_express = (self.provider in {"vertex", "vertex_ai", "vertexai"}) or self.api_key.startswith("AQ.")
+            primary_model = self.model or "gemini-2.5-flash"
+            candidate_models = [primary_model]
+            if primary_model != "gemini-2.0-flash":
+                candidate_models.append("gemini-2.0-flash")
+
+            headers = {
+                "x-goog-api-key": self.api_key,
+                "Content-Type": "application/json",
+            }
             payload = {
-                "system_instruction": {"parts": [{"text": system_instruction}]},
+                "systemInstruction": {"parts": [{"text": system_instruction}]},
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                 "generationConfig": {"temperature": 0.3},
             }
-            resp = requests.post(url, json=payload, timeout=self.timeout_sec)
-            resp.raise_for_status()
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            parts = candidates[0]["content"]["parts"] if candidates else []
-            text = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
-            if not text:
-                return None, "Gemini bos yanit dondurdu."
-            return text, None
+
+            last_err: Optional[str] = None
+            for model_name in candidate_models:
+                if is_vertex_express:
+                    url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model_name}:generateContent"
+                else:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+
+                resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout_sec)
+                if resp.status_code == 404 and model_name != candidate_models[-1]:
+                    last_err = f"404 Not Found ({model_name})"
+                    continue
+                if not resp.ok:
+                    body_preview = (resp.text or "").strip().replace("\n", " ")[:240]
+                    last_err = self._sanitize_error(f"HTTP {resp.status_code} ({model_name}): {body_preview}")
+                    logger.warning("LLM API hatasi (%s/%s): %s", self.provider, model_name, last_err)
+                    return None, last_err
+
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                parts = candidates[0]["content"]["parts"] if candidates else []
+                text = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
+                if not text:
+                    return None, "Gemini bos yanit dondurdu."
+                return text, None
+
+            return None, last_err or "Gemini modeli bulunamadi."
         except Exception as exc:
-            logger.warning("LLM API cagrisi basarisiz (%s/%s): %s", self.provider, self.model, exc)
-            return None, str(exc)
+            clean_err = self._sanitize_error(str(exc))
+            logger.warning("LLM API cagrisi basarisiz (%s/%s): %s", self.provider, self.model, clean_err)
+            return None, clean_err
 
     def _append_test_log(
         self,
