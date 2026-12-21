@@ -3,452 +3,951 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PuffGuard IoT — Canlı Kabin İzleme & AI Kontrol Paneli</title>
+  <title>PuffGuard — Kabin Güvenlik &amp; Telemetri Konsolu</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --surface: #111827;
-      --surface-2: #1f2937;
-      --border: #263245;
-      --text: #f3f4f6;
-      --muted: #9ca3af;
-      --green: #10b981;
-      --blue: #3b82f6;
-      --amber: #f59e0b;
-      --red: #ef4444;
-      --purple: #8b5cf6;
-      --radius: 14px;
+      --bg-page: #f3f4f6;
+      --bg-surface: #ffffff;
+      --bg-subtle: #f8f9fb;
+      --bg-topbar: #0f172a;
+      --bg-viewport: #090c10;
+
+      --border: #e2e6ec;
+      --border-strong: #cbd2dc;
+      --border-topbar: #1e293b;
+
+      --text-primary: #111827;
+      --text-secondary: #4b5563;
+      --text-muted: #6b7280;
+      --text-inverse: #f8fafc;
+      --text-inverse-muted: #94a3b8;
+
+      --accent-ok: #059669;
+      --accent-ok-bg: #ecfdf5;
+      --accent-ok-border: #a7f3d0;
+
+      --accent-warn: #d97706;
+      --accent-warn-bg: #fffbeb;
+      --accent-warn-border: #fde68a;
+
+      --accent-danger: #dc2626;
+      --accent-danger-hover: #b91c1c;
+      --accent-danger-bg: #fef2f2;
+      --accent-danger-border: #fecaca;
+
+      --accent-info: #1d4ed8;
+      --accent-info-bg: #eff6ff;
+      --accent-info-border: #bfdbfe;
+
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
 
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      background: radial-gradient(circle at top right, #162238 0%, var(--bg) 55%);
-      color: var(--text);
+      font-family: var(--font-sans);
+      background-color: var(--bg-page);
+      color: var(--text-primary);
       min-height: 100vh;
-      padding: 20px;
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
 
-    .container {
-      max-width: 1320px;
+    .mono {
+      font-family: var(--font-mono);
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Top Command Bar (Verkada / UniFi Protect inspired) */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background-color: var(--bg-topbar);
+      border-bottom: 1px solid var(--border-topbar);
+      color: var(--text-inverse);
+    }
+
+    .topbar-inner {
+      max-width: 1400px;
       margin: 0 auto;
+      padding: 10px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      background-color: #1e293b;
+      border: 1px solid #334155;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #f8fafc;
+      flex-shrink: 0;
+    }
+
+    .brand-text {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .brand-text h1 {
+      font-size: 0.98rem;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: #ffffff;
+    }
+
+    .brand-text span {
+      font-size: 0.78rem;
+      color: var(--text-inverse-muted);
+      font-weight: 400;
+    }
+
+    .topbar-divider {
+      width: 1px;
+      height: 20px;
+      background-color: #334155;
+    }
+
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 4px;
+      font-size: 0.74rem;
+      font-weight: 500;
+      letter-spacing: 0.01em;
+      background-color: #1e293b;
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+
+    .pill .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background-color: #64748b;
+      flex-shrink: 0;
+    }
+
+    .pill.online {
+      background-color: rgba(5, 150, 105, 0.14);
+      border-color: rgba(16, 185, 129, 0.35);
+      color: #a7f3d0;
+    }
+    .pill.online .dot { background-color: #10b981; }
+
+    .pill.offline,
+    .pill.violation {
+      background-color: rgba(220, 38, 38, 0.16);
+      border-color: rgba(239, 68, 68, 0.4);
+      color: #fecaca;
+    }
+    .pill.offline .dot,
+    .pill.violation .dot { background-color: #ef4444; }
+
+    .pill.calibrating {
+      background-color: rgba(37, 99, 235, 0.16);
+      border-color: rgba(59, 130, 246, 0.4);
+      color: #bfdbfe;
+    }
+    .pill.calibrating .dot { background-color: #3b82f6; }
+
+    /* Light-surface status badges */
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 0.73rem;
+      font-weight: 600;
+      background-color: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .tag .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background-color: #9ca3af;
+    }
+
+    .tag.online {
+      background-color: var(--accent-ok-bg);
+      border-color: var(--accent-ok-border);
+      color: #065f46;
+    }
+    .tag.online .dot { background-color: var(--accent-ok); }
+
+    .tag.violation {
+      background-color: var(--accent-danger-bg);
+      border-color: var(--accent-danger-border);
+      color: #991b1b;
+    }
+    .tag.violation .dot { background-color: var(--accent-danger); }
+
+    .tag.info {
+      background-color: var(--accent-info-bg);
+      border-color: var(--accent-info-border);
+      color: #1e40af;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-sans);
+      font-size: 0.8rem;
+      font-weight: 500;
+      padding: 7px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    button svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    .btn-danger {
+      background-color: var(--accent-danger);
+      border-color: var(--accent-danger);
+      color: #ffffff;
+    }
+    .btn-danger:hover:not(:disabled) {
+      background-color: var(--accent-danger-hover);
+      border-color: var(--accent-danger-hover);
+    }
+
+    .btn-topbar-secondary {
+      background-color: #1e293b;
+      border-color: #334155;
+      color: #e2e8f0;
+    }
+    .btn-topbar-secondary:hover:not(:disabled) {
+      background-color: #273549;
+      border-color: #475569;
+    }
+
+    .btn-primary {
+      background-color: #111827;
+      border-color: #111827;
+      color: #ffffff;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background-color: #1f2937;
+    }
+
+    .btn-secondary {
+      background-color: #ffffff;
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+    .btn-secondary:hover:not(:disabled) {
+      background-color: var(--bg-subtle);
+    }
+
+    /* Main Workspace Layout */
+    .workspace {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 20px 24px 36px;
       display: flex;
       flex-direction: column;
       gap: 20px;
     }
 
-    header {
-      background: var(--surface);
+    .ops-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+      gap: 20px;
+      align-items: start;
+    }
+
+    .right-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    @media (max-width: 1080px) {
+      .ops-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .panel {
+      background-color: var(--bg-surface);
       border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 18px 22px;
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+
+    .panel-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
+      gap: 10px;
+      background-color: var(--bg-surface);
     }
 
-    .brand {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .brand h1 {
-      font-size: 1.45rem;
-      letter-spacing: 0.3px;
+    .panel-title {
       display: flex;
       align-items: center;
-      gap: 10px;
-    }
-
-    .badges {
-      display: flex;
-      flex-wrap: wrap;
       gap: 8px;
-      align-items: center;
-      font-size: 0.8rem;
     }
 
-    .badge {
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-weight: 600;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      color: var(--muted);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--muted);
-    }
-
-    .badge.online { color: #a7f3d0; border-color: rgba(16,185,129,0.4); background: rgba(16,185,129,0.12); }
-    .badge.online .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
-    .badge.offline { color: #fecaca; border-color: rgba(239,68,68,0.4); background: rgba(239,68,68,0.12); }
-    .badge.offline .dot { background: var(--red); }
-    .badge.calibrating { color: #bfdbfe; border-color: rgba(59,130,246,0.45); background: rgba(59,130,246,0.15); }
-    .badge.violation { color: #fecaca; border-color: rgba(239,68,68,0.6); background: rgba(239,68,68,0.22); }
-
-    .controls {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-    }
-
-    button {
-      cursor: pointer;
-      border: 1px solid transparent;
-      border-radius: 10px;
-      padding: 10px 16px;
+    .panel-title h2 {
       font-size: 0.88rem;
       font-weight: 600;
-      color: #fff;
-      transition: transform 0.12s ease, opacity 0.15s ease, background 0.15s ease;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
     }
 
-    button:hover { opacity: 0.92; transform: translateY(-1px); }
-    button:active { transform: translateY(0); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+    .panel-title .sub-label {
+      font-size: 0.74rem;
+      color: var(--text-muted);
+    }
 
-    .btn-danger { background: linear-gradient(135deg, #dc2626, #b91c1c); }
-    .btn-blue { background: linear-gradient(135deg, #2563eb, #1d4ed8); }
-    .btn-purple { background: linear-gradient(135deg, #7c3aed, #6d28d9); }
-    .btn-emerald { background: linear-gradient(135deg, #059669, #047857); }
+    /* Live Camera Viewport */
+    .viewport {
+      background-color: var(--bg-viewport);
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      aspect-ratio: 4 / 3;
+      max-height: 440px;
+      width: 100%;
+      overflow: hidden;
+    }
 
-    .sensor-grid {
+    .viewport img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    /* Integrated Telemetry Strip under Camera */
+    .telemetry-strip {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 16px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-top: 1px solid var(--border);
+      background-color: var(--bg-surface);
     }
 
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 18px 20px;
+    @media (max-width: 720px) {
+      .telemetry-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
     }
 
-    .sensor-card .label {
-      font-size: 0.82rem;
-      color: var(--muted);
+    .metric-cell {
+      padding: 14px 16px;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .metric-cell:last-child {
+      border-right: none;
+    }
+
+    @media (max-width: 720px) {
+      .metric-cell {
+        border-bottom: 1px solid var(--border);
+      }
+      .metric-cell:nth-child(2n) {
+        border-right: none;
+      }
+      .metric-cell:nth-last-child(-n+2) {
+        border-bottom: none;
+      }
+    }
+
+    .metric-label {
+      font-size: 0.71rem;
+      font-weight: 600;
       text-transform: uppercase;
-      letter-spacing: 0.6px;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
     }
 
-    .sensor-card .value {
-      font-size: 2rem;
-      font-weight: 700;
-      margin: 8px 0 4px;
+    .metric-value {
+      font-size: 1.4rem;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      line-height: 1.25;
     }
 
-    .sensor-card .sub {
-      font-size: 0.84rem;
-      color: var(--muted);
+    .metric-sub {
+      font-size: 0.74rem;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 6px;
     }
+
+    .status-dot-inline {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background-color: #9ca3af;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .status-dot-inline.ok { background-color: var(--accent-ok); }
+    .status-dot-inline.danger { background-color: var(--accent-danger); }
 
     .meter-track {
+      position: relative;
       width: 100%;
-      height: 8px;
-      background: var(--surface-2);
-      border-radius: 999px;
-      overflow: hidden;
-      margin-top: 10px;
+      height: 5px;
+      background-color: #e5e7eb;
+      border-radius: 3px;
+      margin-top: 6px;
+      overflow: visible;
     }
 
     .meter-fill {
       height: 100%;
       width: 0%;
-      background: linear-gradient(90deg, var(--green), var(--amber), var(--red));
-      transition: width 0.35s ease;
+      border-radius: 3px;
+      background-color: var(--accent-ok);
+      transition: width 0.3s ease, background-color 0.25s ease;
     }
 
-    .section-title {
+    .meter-fill.warn { background-color: var(--accent-warn); }
+    .meter-fill.danger { background-color: var(--accent-danger); }
+
+    .meter-threshold {
+      position: absolute;
+      top: -3px;
+      bottom: -3px;
+      width: 2px;
+      background-color: #111827;
+      border-radius: 1px;
+      left: 74%;
+      pointer-events: none;
+    }
+
+    /* Segmented Tabs for AI Panel */
+    .tab-bar {
       display: flex;
+      border-bottom: 1px solid var(--border);
+      background-color: var(--bg-subtle);
+      padding: 0 12px;
+      gap: 4px;
+    }
+
+    .tab-btn {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 10px 10px 9px;
+      font-size: 0.79rem;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+
+    .tab-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .tab-btn.active {
+      color: var(--text-primary);
+      font-weight: 600;
+      border-bottom-color: #111827;
+    }
+
+    .tab-pane {
+      display: none;
+      padding: 16px;
+    }
+
+    .tab-pane.active {
+      display: block;
+    }
+
+    .ai-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
       flex-wrap: wrap;
+    }
+
+    .ai-meta {
+      font-size: 0.74rem;
+      color: var(--text-muted);
+    }
+
+    .ai-output {
+      background-color: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-left: 3px solid #334155;
+      border-radius: var(--radius-sm);
+      padding: 14px 15px;
+      min-height: 175px;
+      max-height: 280px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      font-size: 0.84rem;
+      line-height: 1.6;
+      color: var(--text-primary);
+    }
+
+    /* Compact System Metadata Table */
+    .kv-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .kv-row {
+      display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      margin-bottom: 14px;
+      padding: 9px 16px;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.79rem;
     }
 
-    .section-title h2 {
-      font-size: 1.12rem;
-      font-weight: 700;
+    .kv-row:last-child {
+      border-bottom: none;
     }
 
-    .ai-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-      gap: 16px;
+    .kv-key {
+      color: var(--text-muted);
+      font-weight: 500;
     }
 
-    .ai-box {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px;
-      min-height: 140px;
-      white-space: pre-wrap;
-      font-size: 0.9rem;
-      color: #e5e7eb;
+    .kv-val {
+      color: var(--text-primary);
+      font-weight: 500;
+      text-align: right;
+      word-break: break-all;
     }
 
-    .ai-box-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 8px;
-      font-size: 0.82rem;
-      color: var(--muted);
-      font-weight: 600;
-    }
-
+    /* Incident & Evidence List */
     .events-list {
       display: flex;
       flex-direction: column;
-      gap: 16px;
     }
 
     .event-card {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-left: 4px solid var(--red);
-      border-radius: 12px;
-      padding: 16px;
+      border-bottom: 1px solid var(--border);
+      padding: 18px 20px;
       display: grid;
-      grid-template-columns: 1.15fr 1fr;
-      gap: 18px;
+      grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+      gap: 20px;
       align-items: start;
     }
 
-    @media (max-width: 860px) {
-      .event-card { grid-template-columns: 1fr; }
+    .event-card:last-child {
+      border-bottom: none;
     }
 
-    .event-meta {
+    @media (max-width: 900px) {
+      .event-card {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .event-head {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
       align-items: center;
+      gap: 8px;
       margin-bottom: 10px;
     }
 
     .event-id {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.8rem;
-      color: #93c5fd;
+      font-size: 0.75rem;
+      color: var(--text-muted);
     }
 
-    .event-sensors {
+    .event-sensor-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    @media (max-width: 600px) {
+      .event-sensor-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .mini-stat {
+      background-color: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 7px 9px;
+    }
+
+    .mini-stat span {
+      display: block;
+      font-size: 0.68rem;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .mini-stat strong {
       font-size: 0.82rem;
-      color: var(--muted);
-      margin-bottom: 10px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .event-llm-label {
+      font-size: 0.71rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 5px;
     }
 
     .event-llm {
-      background: rgba(17, 24, 39, 0.7);
+      background-color: var(--bg-subtle);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-      font-size: 0.88rem;
+      border-radius: var(--radius-sm);
+      padding: 11px 13px;
+      font-size: 0.83rem;
+      line-height: 1.55;
       white-space: pre-wrap;
-      color: #e5e7eb;
+      color: var(--text-primary);
+    }
+
+    .video-wrap {
+      background-color: var(--bg-viewport);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
     }
 
     .video-wrap video {
       width: 100%;
-      border-radius: 10px;
-      background: #000;
-      border: 1px solid var(--border);
-      max-height: 270px;
+      display: block;
+      max-height: 290px;
+      background-color: #000000;
     }
 
     .video-placeholder {
-      height: 190px;
-      border-radius: 10px;
-      border: 1px dashed var(--border);
+      height: 200px;
       display: flex;
       align-items: center;
       justify-content: center;
-      color: var(--muted);
-      font-size: 0.86rem;
+      color: #94a3b8;
+      font-size: 0.8rem;
       text-align: center;
-      padding: 16px;
-      background: rgba(11, 17, 32, 0.5);
-    }
-
-    .live-feed-wrap {
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      background: #050914;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
-      min-height: 260px;
-      position: relative;
-    }
-
-    .live-feed-wrap img {
-      width: 100%;
-      max-width: 720px;
-      max-height: 400px;
-      object-fit: contain;
-      display: block;
+      padding: 20px;
+      background-color: var(--bg-viewport);
     }
 
     .empty-state {
-      color: var(--muted);
+      padding: 36px 20px;
       text-align: center;
-      padding: 28px;
-      font-size: 0.92rem;
+      color: var(--text-muted);
+      font-size: 0.85rem;
     }
 
+    /* Minimal Toast Notification */
     #toast {
       position: fixed;
-      right: 22px;
-      bottom: 22px;
-      background: #1e293b;
-      border: 1px solid var(--blue);
-      color: #fff;
-      padding: 12px 18px;
-      border-radius: 10px;
-      font-size: 0.88rem;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      right: 20px;
+      bottom: 20px;
+      background-color: #0f172a;
+      border: 1px solid #334155;
+      color: #f8fafc;
+      padding: 10px 15px;
+      border-radius: var(--radius-sm);
+      font-size: 0.82rem;
+      box-shadow: 0 8px 20px rgba(15, 23, 42, 0.24);
       opacity: 0;
+      transform: translateY(6px);
       pointer-events: none;
-      transition: opacity 0.25s ease;
-      z-index: 999;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 100;
     }
 
-    #toast.show { opacity: 1; }
+    #toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
   </style>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div class="brand">
-        <h1>🛡️ PuffGuard IoT Kontrol Paneli</h1>
-        <div class="badges">
-          <span id="deviceBadge" class="badge offline"><span class="dot"></span>Cihaz Çevrimdışı</span>
-          <span id="mqttBadge" class="badge"><span class="dot"></span>MQTT Bekleniyor</span>
-          <span id="stateBadge" class="badge">Durum: —</span>
-          <span id="urlBadge" class="badge">Dashboard URL: —</span>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1>PuffGuard</h1>
+            <span>Kabin Güvenlik &amp; Telemetri</span>
+          </div>
+        </div>
+
+        <div class="topbar-divider" aria-hidden="true"></div>
+
+        <div class="status-strip">
+          <span id="deviceBadge" class="pill offline"><span class="dot"></span>Cihaz Çevrimdışı</span>
+          <span id="mqttBadge" class="pill"><span class="dot"></span>MQTT Bekleniyor</span>
+          <span id="stateBadge" class="pill"><span class="dot"></span>Durum: —</span>
         </div>
       </div>
 
       <div class="controls">
-        <button class="btn-danger" onclick="sendCommand('SILENCE')">🔇 Alarmı Sustur</button>
-        <button class="btn-blue" onclick="sendCommand('RECALIBRATE')">🔄 MQ Yeniden Kalibre Et</button>
+        <button class="btn-danger" onclick="sendCommand('SILENCE')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <line x1="23" y1="9" x2="17" y2="15"></line>
+            <line x1="17" y1="9" x2="23" y2="15"></line>
+          </svg>
+          Alarmı Sustur
+        </button>
+        <button class="btn-topbar-secondary" onclick="sendCommand('RECALIBRATE')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+          MQ Kalibrasyonu
+        </button>
       </div>
-    </header>
+    </div>
+  </header>
 
-    <!-- Live Sensor Cards -->
-    <section class="sensor-grid">
-      <div class="card sensor-card">
-        <div class="label">Sıcaklık (DHT22)</div>
-        <div id="tempVal" class="value">—</div>
-        <div class="sub">Kabin ortam sıcaklığı</div>
-      </div>
-
-      <div class="card sensor-card">
-        <div class="label">Bağıl Nem (DHT22)</div>
-        <div id="humVal" class="value">—</div>
-        <div class="sub">Kabin bağıl nem oranı</div>
-      </div>
-
-      <div class="card sensor-card">
-        <div class="label">MQ Voltaj / Dinamik Eşik</div>
-        <div id="mqVal" class="value">—</div>
-        <div id="mqSub" class="sub">Aktif Eşik: —</div>
-        <div class="meter-track"><div id="mqMeter" class="meter-fill"></div></div>
-      </div>
-
-      <div class="card sensor-card">
-        <div class="label">Gaz Yoğunluğu & Duman</div>
-        <div id="ppmVal" class="value">—</div>
-        <div id="smokeSub" class="sub">Duman Durumu: —</div>
-      </div>
-    </section>
-
-    <!-- Live MJPEG Camera Feed (reads shared /dev/shm JPEG written by main.py; zero camera conflict) -->
-    <section class="card">
-      <div class="section-title">
-        <h2>📷 Canlı Kamera Akışı (Yüz &amp; YOLOv8 Kutuları)</h2>
-        <span id="liveFeedBadge" class="badge">Akış Bekleniyor</span>
-      </div>
-      <div class="live-feed-wrap">
-        <img
-          id="liveFeedImg"
-          src="/video_feed"
-          alt="PuffGuard Canlı Kamera Akışı"
-          onerror="scheduleLiveFeedReconnect()"
-          onload="markLiveFeedOk()"
-        />
-      </div>
-    </section>
-
-    <!-- AI Advisor & Executive Summary Panel -->
-    <section class="card">
-      <div class="section-title">
-        <h2>🤖 AI Ortam Danışmanı & Olay Özeti</h2>
-        <div class="controls">
-          <button id="btnAdvise" class="btn-emerald" onclick="requestAirAdvice()">🌿 Hava Kalitesi Tavsiyesi</button>
-          <button id="btnSummarize" class="btn-purple" onclick="requestHistorySummary()">📋 Geçmiş Özeti Oluştur</button>
-        </div>
-      </div>
-
-      <div class="ai-grid">
-        <div>
-          <div class="ai-box-header">
-            <span>Hava Kalitesi & Havalandırma Danışmanı</span>
-            <span id="adviceMeta">—</span>
+  <main class="workspace">
+    <div class="ops-grid">
+      <!-- Left: Live Camera & Integrated Telemetry Strip -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <h2>Canlı Kamera Akışı</h2>
+            <span class="sub-label mono">CAM-01 · 640×480</span>
           </div>
-          <div id="airAdviceBox" class="ai-box">Mevcut sıcaklık, nem ve MQ gaz trendine göre analiz almak için "Hava Kalitesi Tavsiyesi" butonuna tıklayın.</div>
+          <span id="liveFeedBadge" class="tag"><span class="dot"></span>Akış Bekleniyor</span>
         </div>
 
-        <div>
-          <div class="ai-box-header">
-            <span>Yönetici Olay Özeti</span>
-            <span id="summaryMeta">—</span>
+        <div class="viewport">
+          <img
+            id="liveFeedImg"
+            src="/video_feed"
+            alt="PuffGuard Canlı Kamera Akışı"
+            onerror="scheduleLiveFeedReconnect()"
+            onload="markLiveFeedOk()"
+          />
+        </div>
+
+        <div class="telemetry-strip">
+          <div class="metric-cell">
+            <span class="metric-label">Sıcaklık</span>
+            <div id="tempVal" class="metric-value tabular">—</div>
+            <span class="metric-sub">DHT22 · Ortam</span>
           </div>
-          <div id="historySummaryBox" class="ai-box">Geçmiş ihlal kayıtlarından kurumsal yönetici özeti üretmek için "Geçmiş Özeti Oluştur" butonuna tıklayın.</div>
-        </div>
-      </div>
-    </section>
 
-    <!-- Violation Events & Embedded MP4 Evidence Player -->
-    <section class="card">
-      <div class="section-title">
-        <h2>🎥 İhlal Kayıtları ve Canlı Kanıt Video Oynatıcı</h2>
-        <span id="eventCountBadge" class="badge">0 Kayıt</span>
+          <div class="metric-cell">
+            <span class="metric-label">Bağıl Nem</span>
+            <div id="humVal" class="metric-value tabular">—</div>
+            <span class="metric-sub">DHT22 · Kabin</span>
+          </div>
+
+          <div class="metric-cell">
+            <span class="metric-label">MQ Sensör Voltajı</span>
+            <div id="mqVal" class="metric-value tabular">—</div>
+            <span id="mqSub" class="metric-sub tabular">Eşik: —</span>
+            <div class="meter-track" title="Canlı voltaj ve dinamik eşik çizgisi">
+              <div id="mqMeter" class="meter-fill"></div>
+              <div id="mqThresholdMark" class="meter-threshold"></div>
+            </div>
+          </div>
+
+          <div class="metric-cell">
+            <span class="metric-label">Gaz / Duman</span>
+            <div id="ppmVal" class="metric-value tabular">—</div>
+            <span id="smokeSub" class="metric-sub"><span class="status-dot-inline"></span>Bekleniyor</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: AI Advisory & System Metadata -->
+      <div class="right-stack">
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">
+              <h2>Yapay Zeka Değerlendirme Paneli</h2>
+              <span class="sub-label">Salt Danışman Modu</span>
+            </div>
+          </div>
+
+          <div class="tab-bar" role="tablist">
+            <button id="tabBtnAdvice" class="tab-btn active" role="tab" aria-selected="true" onclick="switchAiTab('advice')">
+              Hava Kalitesi Analizi
+            </button>
+            <button id="tabBtnSummary" class="tab-btn" role="tab" aria-selected="false" onclick="switchAiTab('summary')">
+              Yönetici Olay Özeti
+            </button>
+          </div>
+
+          <div id="tabPaneAdvice" class="tab-pane active">
+            <div class="ai-toolbar">
+              <span id="adviceMeta" class="ai-meta mono">—</span>
+              <button id="btnAdvise" class="btn-primary" onclick="requestAirAdvice()">
+                Analiz Oluştur
+              </button>
+            </div>
+            <div id="airAdviceBox" class="ai-output">Mevcut sıcaklık, bağıl nem ve MQ gaz eğilimlerine göre havalandırma değerlendirmesi almak için "Analiz Oluştur" butonunu kullanın.</div>
+          </div>
+
+          <div id="tabPaneSummary" class="tab-pane">
+            <div class="ai-toolbar">
+              <span id="summaryMeta" class="ai-meta mono">—</span>
+              <button id="btnSummarize" class="btn-primary" onclick="requestHistorySummary()">
+                Özet Oluştur
+              </button>
+            </div>
+            <div id="historySummaryBox" class="ai-output">Kaydedilen ihlal olaylarını dönem bazlı özetlemek için "Özet Oluştur" butonunu kullanın.</div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">
+              <h2>Sistem &amp; Bağlantı Bilgisi</h2>
+            </div>
+          </div>
+          <div class="kv-list">
+            <div class="kv-row">
+              <span class="kv-key">Dashboard Adresi</span>
+              <span id="urlBadge" class="kv-val mono">—</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-key">MQTT Topic Ön Eki</span>
+              <span id="topicVal" class="kv-val mono">—</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-key">AI Model</span>
+              <span id="llmModelVal" class="kv-val mono">—</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-key">Alınan Telemetri</span>
+              <span id="telemetryCountVal" class="kv-val mono tabular">0 örnek</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Bottom: Violation Events & MP4 Evidence Review -->
+    <section class="panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <h2>İhlal Kayıtları ve Kanıt Arşivi</h2>
+          <span class="sub-label">10 sn MP4 kayıt &amp; otomatik olay analizi</span>
+        </div>
+        <span id="eventCountBadge" class="tag tabular">0 Kayıt</span>
       </div>
       <div id="eventsList" class="events-list">
-        <div class="empty-state">Henüz bir ihlal kaydı gelmedi. Yeni ihlal algılandığında AI yorumu ve 10 saniyelik MP4 kanıt videosu burada otomatik görünecektir.</div>
+        <div class="empty-state">
+          Henüz kayıtlı bir ihlal bulunmuyor. Yeni bir olay doğrulandığında sensör verileri, yapay zeka yorumu ve 10 saniyelik H.264 kanıt videosu burada listelenir.
+        </div>
       </div>
     </section>
-  </div>
+  </main>
 
-  <div id="toast"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
 
   <script>
     let lastEventsSignature = "";
     let liveFeedRetryTimer = null;
 
+    function switchAiTab(tab) {
+      const isAdvice = tab === "advice";
+      document.getElementById("tabBtnAdvice").classList.toggle("active", isAdvice);
+      document.getElementById("tabBtnAdvice").setAttribute("aria-selected", String(isAdvice));
+      document.getElementById("tabBtnSummary").classList.toggle("active", !isAdvice);
+      document.getElementById("tabBtnSummary").setAttribute("aria-selected", String(!isAdvice));
+      document.getElementById("tabPaneAdvice").classList.toggle("active", isAdvice);
+      document.getElementById("tabPaneSummary").classList.toggle("active", !isAdvice);
+    }
+
     function markLiveFeedOk() {
       const b = document.getElementById("liveFeedBadge");
       if (b) {
-        b.className = "badge online";
+        b.className = "tag online";
         b.innerHTML = `<span class="dot"></span>Canlı Yayın Aktif`;
       }
     }
@@ -456,8 +955,8 @@
     function scheduleLiveFeedReconnect() {
       const b = document.getElementById("liveFeedBadge");
       if (b) {
-        b.className = "badge";
-        b.innerHTML = `<span class="dot"></span>Kamera Karesi Bekleniyor...`;
+        b.className = "tag";
+        b.innerHTML = `<span class="dot"></span>Kamera Karesi Bekleniyor`;
       }
       if (liveFeedRetryTimer) return;
       liveFeedRetryTimer = setTimeout(() => {
@@ -491,6 +990,22 @@
       }
     }
 
+    function formatReasonLabel(reason) {
+      const r = String(reason || "").toLowerCase();
+      if (r.includes("cigarette")) return "Sigara Tespiti";
+      if (r.includes("mq_smoke")) return "MQ Gaz / Duman Eşiği";
+      if (r.includes("drowsiness")) return "Uzun Süreli Uyku";
+      if (r.includes("camera_obstructed")) return "Kamera Engeli";
+      return reason || "İhlal Kaydı";
+    }
+
+    function formatStateLabel(state) {
+      const s = String(state || "normal").toLowerCase();
+      if (s === "violation") return "İHLAL";
+      if (s === "calibrating") return "KALİBRASYON";
+      return "NORMAL";
+    }
+
     async function sendCommand(command) {
       try {
         const res = await fetch("/api/command", {
@@ -500,7 +1015,8 @@
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Komut başarısız");
-        showToast(`Komut gönderildi: ${command}`);
+        const label = command === "SILENCE" ? "Alarm susturma komutu iletildi" : "MQ yeniden kalibrasyon başlatıldı";
+        showToast(label);
       } catch (err) {
         showToast(`Hata: ${err.message}`);
       }
@@ -510,13 +1026,13 @@
       const btn = document.getElementById("btnAdvise");
       const box = document.getElementById("airAdviceBox");
       btn.disabled = true;
-      box.textContent = "AI hava kalitesi analizi oluşturuluyor...";
+      box.textContent = "Hava kalitesi analizi hazırlanıyor...";
       try {
         const res = await fetch("/api/llm/advise", { method: "POST" });
         const data = await res.json();
         box.textContent = data.advice || "Yanıt alınamadı.";
         document.getElementById("adviceMeta").textContent =
-          (data.used_fallback ? "Yerel Özet • " : "LLM • ") + formatTime(data.timestamp);
+          (data.used_fallback ? "Yerel Özet · " : "LLM · ") + formatTime(data.timestamp);
       } catch (err) {
         box.textContent = `Analiz alınamadı: ${err.message}`;
       } finally {
@@ -528,13 +1044,13 @@
       const btn = document.getElementById("btnSummarize");
       const box = document.getElementById("historySummaryBox");
       btn.disabled = true;
-      box.textContent = "Geçmiş ihlal kayıtları özetleniyor...";
+      box.textContent = "Geçmiş olaylar özetleniyor...";
       try {
         const res = await fetch("/api/llm/summarize", { method: "POST" });
         const data = await res.json();
         box.textContent = data.summary || "Yanıt alınamadı.";
         document.getElementById("summaryMeta").textContent =
-          (data.used_fallback ? "Yerel Özet • " : "LLM • ") + formatTime(data.timestamp);
+          (data.used_fallback ? "Yerel Özet · " : "LLM · ") + formatTime(data.timestamp);
       } catch (err) {
         box.textContent = `Özet alınamadı: ${err.message}`;
       } finally {
@@ -550,41 +1066,50 @@
       document.getElementById("eventCountBadge").textContent = `${events.length} Kayıt`;
       const container = document.getElementById("eventsList");
       if (!events.length) {
-        container.innerHTML = `<div class="empty-state">Henüz bir ihlal kaydı gelmedi. Yeni ihlal algılandığında AI yorumu ve 10 saniyelik MP4 kanıt videosu burada otomatik görünecektir.</div>`;
+        container.innerHTML = `<div class="empty-state">Henüz kayıtlı bir ihlal bulunmuyor. Yeni bir olay doğrulandığında sensör verileri, yapay zeka yorumu ve 10 saniyelik H.264 kanıt videosu burada listelenir.</div>`;
         return;
       }
 
       container.innerHTML = events.map(ev => {
         const s = ev.sensors || {};
         const confPct = Math.round((Number(ev.confidence || 0)) * 100);
-        const transportBadge = ev.video_transport
-          ? `<span class="badge">${escapeHtml(ev.video_transport.toUpperCase())} Video</span>`
+        const transportTag = ev.video_transport
+          ? `<span class="tag info mono">${escapeHtml(ev.video_transport.toUpperCase())}</span>`
           : "";
         const videoBlock = ev.video_url
           ? `<video controls preload="metadata" src="${escapeHtml(ev.video_url)}"></video>`
-          : `<div class="video-placeholder">10 saniyelik kanıt videosu hazırlanıyor veya yükleniyor...</div>`;
+          : `<div class="video-placeholder">10 saniyelik H.264 kanıt videosu hazırlanıyor...</div>`;
+
+        const tempStr = s.temperature_c != null ? `${Number(s.temperature_c).toFixed(1)} °C` : "—";
+        const humStr = s.humidity_pct != null ? `%${Number(s.humidity_pct).toFixed(1)}` : "—";
+        const mqStr = s.mq_voltage != null
+          ? `${Number(s.mq_voltage).toFixed(2)} V / ${s.mq_threshold != null ? Number(s.mq_threshold).toFixed(2) + " V" : "—"}`
+          : "—";
+        const ppmStr = s.gas_ppm != null ? `${Number(s.gas_ppm).toFixed(1)} ppm` : "—";
 
         return `
-          <div class="event-card">
+          <article class="event-card">
             <div>
-              <div class="event-meta">
-                <span class="badge violation">${escapeHtml(ev.reason)}</span>
-                <span class="badge">Güven: %${confPct}</span>
-                ${transportBadge}
-                <span class="event-id">${escapeHtml(ev.event_id)}</span>
-                <span class="badge">${escapeHtml(formatTime(ev.timestamp))}</span>
+              <div class="event-head">
+                <span class="tag violation"><span class="dot"></span>${escapeHtml(formatReasonLabel(ev.reason))}</span>
+                <span class="tag tabular">Güven: %${confPct}</span>
+                ${transportTag}
+                <span class="tag tabular">${escapeHtml(formatTime(ev.timestamp))}</span>
+                <span class="event-id mono">${escapeHtml(ev.event_id)}</span>
               </div>
-              <div class="event-sensors">
-                Sıcaklık: <strong>${s.temperature_c ?? "—"}°C</strong> •
-                Nem: <strong>%${s.humidity_pct ?? "—"}</strong> •
-                MQ: <strong>${s.mq_voltage != null ? Number(s.mq_voltage).toFixed(2) + "V" : "—"}</strong>
-                (Eşik: ${s.mq_threshold != null ? Number(s.mq_threshold).toFixed(2) + "V" : "—"}) •
-                Gaz: <strong>${s.gas_ppm ?? "—"} ppm</strong>
+
+              <div class="event-sensor-grid tabular">
+                <div class="mini-stat"><span>Sıcaklık</span><strong>${escapeHtml(tempStr)}</strong></div>
+                <div class="mini-stat"><span>Nem</span><strong>${escapeHtml(humStr)}</strong></div>
+                <div class="mini-stat"><span>MQ / Eşik</span><strong>${escapeHtml(mqStr)}</strong></div>
+                <div class="mini-stat"><span>Gaz</span><strong>${escapeHtml(ppmStr)}</strong></div>
               </div>
-              <div class="event-llm">${escapeHtml(ev.llm_analysis || "LLM analizi bekleniyor...")}</div>
+
+              <div class="event-llm-label">Olay Değerlendirmesi</div>
+              <div class="event-llm">${escapeHtml(ev.llm_analysis || "Olay analizi hazırlanıyor...")}</div>
             </div>
             <div class="video-wrap">${videoBlock}</div>
-          </div>
+          </article>
         `;
       }).join("");
     }
@@ -595,21 +1120,30 @@
         const data = await res.json();
 
         const devBadge = document.getElementById("deviceBadge");
-        devBadge.className = "badge " + (data.device_online ? "online" : "offline");
+        devBadge.className = "pill " + (data.device_online ? "online" : "offline");
         devBadge.innerHTML = `<span class="dot"></span>${data.device_online ? "Cihaz Çevrimiçi" : "Cihaz Çevrimdışı"}`;
 
         const mqttBadge = document.getElementById("mqttBadge");
-        mqttBadge.className = "badge " + (data.mqtt_connected ? "online" : "offline");
-        mqttBadge.innerHTML = `<span class="dot"></span>${data.mqtt_connected ? "MQTT Bağlı" : "MQTT Bağlı Değil"}`;
+        mqttBadge.className = "pill " + (data.mqtt_connected ? "online" : "offline");
+        mqttBadge.innerHTML = `<span class="dot"></span>${data.mqtt_connected ? "MQTT Bağlı" : "MQTT Kapalı"}`;
 
-        document.getElementById("urlBadge").textContent = `Dashboard: ${data.dashboard_url}`;
+        document.getElementById("urlBadge").textContent = data.dashboard_url || "—";
+        document.getElementById("topicVal").textContent = data.topic_prefix || "—";
+        document.getElementById("telemetryCountVal").textContent = `${data.telemetry_count ?? 0} örnek`;
+
+        if (data.llm) {
+          const llmStatus = data.llm.configured
+            ? `${data.llm.provider} / ${data.llm.model}`
+            : "Yerel Fallback (API Key Yok)";
+          document.getElementById("llmModelVal").textContent = llmStatus;
+        }
 
         const t = data.latest_telemetry;
         if (t) {
           const st = String(t.state || "normal").toLowerCase();
           const stateBadge = document.getElementById("stateBadge");
-          stateBadge.className = "badge " + (st === "violation" ? "violation" : (st === "calibrating" ? "calibrating" : "online"));
-          stateBadge.textContent = `Durum: ${st.toUpperCase()}`;
+          stateBadge.className = "pill " + (st === "violation" ? "violation" : (st === "calibrating" ? "calibrating" : "online"));
+          stateBadge.innerHTML = `<span class="dot"></span>Durum: ${formatStateLabel(st)}`;
 
           document.getElementById("tempVal").textContent = t.temperature_c != null ? `${Number(t.temperature_c).toFixed(1)} °C` : "—";
           document.getElementById("humVal").textContent = t.humidity_pct != null ? `%${Number(t.humidity_pct).toFixed(1)}` : "—";
@@ -619,11 +1153,22 @@
           document.getElementById("mqVal").textContent = volt != null ? `${volt.toFixed(2)} V` : "—";
           document.getElementById("mqSub").textContent = `Dinamik Eşik: ${thr.toFixed(2)} V`;
 
-          const pct = volt != null ? Math.min(100, Math.max(0, (volt / Math.max(thr * 1.35, 0.5)) * 100)) : 0;
-          document.getElementById("mqMeter").style.width = `${pct.toFixed(0)}%`;
+          const scaleMax = Math.max(thr * 1.35, 1.5);
+          const pct = volt != null ? Math.min(100, Math.max(0, (volt / scaleMax) * 100)) : 0;
+          const thrPct = Math.min(96, Math.max(10, (thr / scaleMax) * 100));
+
+          const meterEl = document.getElementById("mqMeter");
+          meterEl.style.width = `${pct.toFixed(1)}%`;
+          meterEl.className = "meter-fill" + (volt != null && volt >= thr ? " danger" : (volt != null && volt >= thr * 0.85 ? " warn" : ""));
+          document.getElementById("mqThresholdMark").style.left = `${thrPct.toFixed(1)}%`;
 
           document.getElementById("ppmVal").textContent = t.gas_ppm != null ? `${Number(t.gas_ppm).toFixed(1)} ppm` : "—";
-          document.getElementById("smokeSub").textContent = `Duman Durumu: ${t.smoke_detected ? "🚨 TESPİT EDİLDİ" : "✅ Temiz"}`;
+          const smokeEl = document.getElementById("smokeSub");
+          if (t.smoke_detected) {
+            smokeEl.innerHTML = `<span class="status-dot-inline danger"></span>Duman Tespit Edildi`;
+          } else {
+            smokeEl.innerHTML = `<span class="status-dot-inline ok"></span>Temiz Hava`;
+          }
         }
 
         if (data.latest_air_advice && document.getElementById("adviceMeta").textContent === "—") {
