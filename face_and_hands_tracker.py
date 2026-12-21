@@ -338,10 +338,13 @@ def cleanup_old_recordings(
 _local_ffmpeg_semaphore = threading.Semaphore(1)
 
 
-def _transcode_local_mp4_to_h264(video_path: Path) -> None:
-    """Optionally transcode saved MP4 to H.264 on 1 low-priority CPU thread (never blocks camera loop)."""
-    if not shutil.which("ffmpeg") or not video_path.is_file():
-        return
+def _transcode_local_mp4_to_h264(video_path: Path) -> bool:
+    """Transcode saved MP4 to browser-playable H.264 on 1 low-priority CPU thread (never blocks camera loop)."""
+    if not video_path.is_file():
+        return False
+    if not shutil.which("ffmpeg"):
+        logger.warning("ffmpeg bulunamadi; video ham mp4v olarak kaldi (%s)", video_path.name)
+        return False
     tmp_h264 = video_path.with_name(f"{video_path.stem}_h264{video_path.suffix}")
     cmd = [
         "ffmpeg",
@@ -363,21 +366,26 @@ def _transcode_local_mp4_to_h264(video_path: Path) -> None:
             res = subprocess.run(
                 cmd,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 timeout=60,
             )
             if res.returncode == 0 and tmp_h264.exists() and tmp_h264.stat().st_size > 0:
                 tmp_h264.replace(video_path)
                 logger.info("Yerel kanit videosu H.264 formatina donusturuldu (1 thread): %s", video_path.name)
-            elif tmp_h264.exists():
+                return True
+            err_tail = (res.stderr or b"").decode("utf-8", errors="ignore").strip()[-200:]
+            logger.warning("Yerel FFmpeg H.264 donusumu basarisiz (rc=%s, %s): %s", res.returncode, video_path.name, err_tail)
+            if tmp_h264.exists():
                 tmp_h264.unlink()
+            return False
         except Exception as exc:
-            logger.debug("Yerel FFmpeg donusturme atlandi (%s): %s", video_path.name, exc)
+            logger.warning("Yerel FFmpeg donusturme hatasi (%s): %s", video_path.name, exc)
             if tmp_h264.exists():
                 try:
                     tmp_h264.unlink()
                 except Exception:
                     pass
+            return False
 
 
 class AsyncEvidenceVideoWriter:
@@ -507,7 +515,8 @@ class AsyncEvidenceVideoWriter:
             if out is not None:
                 out.release()
             if saved_ok:
-                _transcode_local_mp4_to_h264(self.video_path)
+                is_h264 = _transcode_local_mp4_to_h264(self.video_path)
+                self.is_h264 = is_h264
                 if self._on_saved is not None:
                     try:
                         self._on_saved(self.video_path)
@@ -1571,16 +1580,26 @@ def main(
                 pass
 
     def _on_evidence_saved(saved_path: Path, event_id: str) -> None:
+        local_attached = False
+        local_url = ""
         if embedded_dashboard_hub is not None:
             try:
+                local_url = embedded_dashboard_hub.get_dashboard_url().rstrip("/")
                 embedded_dashboard_hub.attach_evidence_video(
                     event_id=event_id,
                     filename=saved_path.name,
                     raw_bytes=saved_path.read_bytes(),
                     transport="local",
+                    already_h264=True,
                 )
+                local_attached = True
             except Exception as exc:
-                logger.debug("Yerel dashboard video ekleme hatasi: %s", exc)
+                logger.warning("Yerel dashboard video ekleme hatasi: %s", exc)
+
+        # Kendi gomulu dashboard'umuza zaten yerel eklendiyse kendimize tekrar HTTP/MQTT yukleme yapma (cakismayi onler)
+        remote_url = (mqtt_client.dashboard_url or "").rstrip("/")
+        if local_attached and (not remote_url or remote_url == local_url):
+            return
         mqtt_client.upload_evidence_async(saved_path, event_id)
 
     # Resolve YOLOv8 model candidates (NCNN -> ONNX -> PT fallback)

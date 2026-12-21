@@ -359,8 +359,8 @@ class DashboardHub:
                 if ev is not None:
                     ev["llm_analysis"] = "LLM analizi gecici olarak kullanilamiyor."
 
-    def _transcode_to_h264_worker(self, dest_path: Path) -> None:
-        """Transcode MP4 to browser-compatible H.264 on 1 low-priority CPU thread."""
+    def _transcode_to_h264_worker(self, event_id: str, dest_path: Path, safe_name: str) -> None:
+        """Transcode MP4 to browser-compatible H.264 on 1 low-priority CPU thread and cache-bust UI URL."""
         tmp_h264 = dest_path.with_name(f"{dest_path.stem}_h264{dest_path.suffix}")
         with self._transcode_semaphore:
             try:
@@ -373,6 +373,11 @@ class DashboardHub:
                 )
                 if res.returncode == 0 and tmp_h264.exists() and tmp_h264.stat().st_size > 0:
                     tmp_h264.replace(dest_path)
+                    # Bump cache-buster query param so browser <video> immediately reloads playable H.264
+                    with self._lock:
+                        ev = self._events_by_id.get(event_id)
+                        if ev is not None:
+                            ev["video_url"] = f"/evidence/{safe_name}?v={int(time.time())}"
                     logger.info("Kanit videosu H.264 formatina donusturuldu (1 thread): %s", dest_path.name)
                 elif tmp_h264.exists():
                     tmp_h264.unlink()
@@ -384,17 +389,29 @@ class DashboardHub:
                     except Exception:
                         pass
 
-    def attach_evidence_video(self, event_id: str, filename: str, raw_bytes: bytes, transport: str) -> str:
+    def attach_evidence_video(
+        self,
+        event_id: str,
+        filename: str,
+        raw_bytes: bytes,
+        transport: str,
+        already_h264: bool = False,
+    ) -> str:
         safe_name = _sanitize_filename(filename, fallback=f"{event_id}.mp4")
         dest_path = self.evidence_dir / safe_name
-        dest_path.write_bytes(raw_bytes)
-        threading.Thread(
-            target=self._transcode_to_h264_worker,
-            args=(dest_path,),
-            name=f"PuffGuardFFmpeg-{event_id}",
-            daemon=True,
-        ).start()
-        video_url = f"/evidence/{safe_name}"
+        # Atomic write prevents browser or FFmpeg from reading a half-written MP4
+        tmp_write = dest_path.with_name(f"{dest_path.stem}.write.tmp")
+        tmp_write.write_bytes(raw_bytes)
+        tmp_write.replace(dest_path)
+
+        if not already_h264:
+            threading.Thread(
+                target=self._transcode_to_h264_worker,
+                args=(event_id, dest_path, safe_name),
+                name=f"PuffGuardFFmpeg-{event_id}",
+                daemon=True,
+            ).start()
+        video_url = f"/evidence/{safe_name}?v={int(time.time())}"
 
         with self._lock:
             ev = self._events_by_id.get(event_id)

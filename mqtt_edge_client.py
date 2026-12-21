@@ -76,7 +76,7 @@ class MqttEdgeClient:
         telemetry_provider: Optional[Callable[[], dict[str, Any]]] = None,
         on_silence: Optional[Callable[[], None]] = None,
         on_recalibrate: Optional[Callable[[], None]] = None,
-        http_timeout_sec: float = 5.0,
+        http_timeout_sec: float = 15.0,
     ) -> None:
         self.enabled = bool(enabled)
         self.broker_host = broker_host
